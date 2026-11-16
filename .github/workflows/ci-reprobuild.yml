@@ -93,15 +93,21 @@ jobs:
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        env:
+          WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # reprobuild v0.2.23 (9dbf4e710d) on every leg. Unix legs build that
-          # commit from source and the step below asserts it; Windows x64
-          # installs the v0.2.23 release archive, and Windows arm64 runs that
-          # x86_64 archive under emulation.
-          repro-from-source: ${{ runner.os != 'Windows' && 'true' || 'false' }}
-          repro-version: v0.2.23
-          repro-build-pin: "9dbf4e710d7cc0b9a79a4bcd54c931afb6849dd0"
+          # The Reprobuild engine is the fleet pin: the `reprobuild` input of
+          # nixos-modules' (metacraft-labs/devops-modules) flake.lock. Every leg builds that revision from
+          # source (Windows ARM64 as x64 under emulation), so CI runs the
+          # engine the fleet runs; a release install would not. The companion
+          # pins are that revision's own flake.lock entries. These literals
+          # follow nixos-modules and are replaced when the pin moves into infra.
+          repro-from-source: "true"
+          repro-build-pin: "84b459adda91535f0b89424dfc95aa34bfa67a32"
+          repro-runquota-pin: "f9e1a4d3f3ba7840aefe56883127653af9c5a608"
+          repro-io-mon-pin: "35829647d603b481276d2632b39ec2a9ce3625b2"
+          repro-stackable-hooks-pin: "c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a"
           gh-token: ${{ steps.ci_token.outputs.token }}
           # A job-scoped broker re-mints the Nix GitHub credential while
           # setup and the build run, so it outlives the token's one hour.
@@ -117,7 +123,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          test "$(git -C .reprobuild-src rev-parse HEAD)" = 9dbf4e710d7cc0b9a79a4bcd54c931afb6849dd0
+          test "$(git -C .reprobuild-src rev-parse HEAD)" = 84b459adda91535f0b89424dfc95aa34bfa67a32
           test -z "$(git -C .reprobuild-src status --porcelain)"
           test "$(command -v repro)" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/repro"
           test "${REPROBUILD_NIX_DAEMON_BIN}" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/reprobuild-nix-daemon"
