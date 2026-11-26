@@ -92,22 +92,16 @@ jobs:
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
+        id: dev-env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # The Reprobuild engine is the fleet pin: `pins/reprobuild.json` in
-          # metacraft-labs/metacraft-github-actions. Every leg builds that revision
-          # from source (Windows ARM64 as x64 under emulation), so CI runs the
-          # engine the fleet runs; a release install would not. The companion
-          # pins are that revision's own flake.lock entries. These literals
-          # follow that pin file and move with it.
-          repro-from-source: "true"
-          repro-build-pin: "d1bf1f065aca01b90c3bbdddc57d14e977f49e1a"
-          repro-runquota-pin: "6ff973131e7f715f0237cb0f08b8dd16cbeba0dc"
-          repro-io-mon-pin: "b1c32599f9cd671b150f68de2b21bdc9ae0c42be"
-          repro-stackable-hooks-pin: "c34e3252d413361a0f250d8921e00c119d30e114"
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # with the companion revisions that pinned revision locks. Windows
+          # ARM64 runs it as x64 under emulation.
           gh-token: ${{ steps.ci_token.outputs.token }}
           # A job-scoped broker re-mints the Nix GitHub credential while
           # setup and the build run, so it outlives the token's one hour.
@@ -119,14 +113,27 @@ jobs:
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      - name: Assert newly built source and helper identity
+      - name: Assert the pinned engine and helper identity
+        # setup-dev-env reports the engine it installed. It is the pin, not an
+        # override, and a source build (macOS; Linux when the binary cache
+        # misses) is a clean checkout of that commit. A Linux cache hit
+        # installs the pinned commit's Nix package, which has no checkout.
         if: runner.os != 'Windows'
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
         run: |
           set -euo pipefail
-          test "$(git -C .reprobuild-src rev-parse HEAD)" = d1bf1f065aca01b90c3bbdddc57d14e977f49e1a
-          test -z "$(git -C .reprobuild-src status --porcelain)"
-          test "$(command -v repro)" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/repro"
-          test "${REPROBUILD_NIX_DAEMON_BIN}" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/reprobuild-nix-daemon"
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          test "${REPRO_ORIGIN}" = pin
+          if [ "${REPRO_INSTALL_SOURCE}" = source ]; then
+            test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
+            test -z "$(git -C .reprobuild-src status --porcelain)"
+            test "$(command -v repro)" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/repro"
+            test "${REPROBUILD_NIX_DAEMON_BIN}" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/reprobuild-nix-daemon"
+          fi
           test -x "${REPROBUILD_NIX_DAEMON_BIN}"
           "${REPROBUILD_NIX_DAEMON_BIN}" --help
           repro --version
