@@ -27,6 +27,7 @@
 ##
 ## TON: test corpus is pre-compiled TVM .boc fixtures.
 
+import std/os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
@@ -40,6 +41,17 @@ package codetracer_ton_recorder:
   # ``repro build`` refuses to run with "typed tool provisioning is
   # required for uses declarations".
   defaultToolProvisioning "path"
+
+  # CI clones these siblings beside the checkout (.github/sibling-repos), and
+  # the clone action resolves each one from the committed lock, so the lock
+  # must pin them. No build edge declares them with `uses:`: they are pinned,
+  # not used. nim-stew and nim-results are the trace-format Nim package's
+  # nimble `requires`; the ct-print edge below compiles from these checkouts.
+  pinned:
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
 
   uses:
     # Rust toolchain — declared by version so the tarball-direct
@@ -154,78 +166,98 @@ package codetracer_ton_recorder:
     # §M4 — the whole-binary edge becomes a fan-out point without
     # changing this recipe.
 
-    let testsBuild = cargo.test(
-      locked = true,
-      noRun = true,
-      actionId = "codetracer-ton-recorder.cargo-test-build",
-      extraInputs = @[
-        "Cargo.toml", "Cargo.lock",
-        "src", "tests"
-      ],
-      extraOutputs = @["target/debug/deps"])
+    # Reprobuild runs every `build:` body once more while the provider
+    # starts, with no request and so no project root
+    # (`activeProviderProjectRoot()` is empty). Only a real invocation
+    # registers this package's graph: the startup pass's registrations are
+    # reset before it. The decoder's dependency directories are absolute paths
+    # under the project root, and `buildCtPrint` refuses any other, so in the
+    # startup pass the decoder and the test edges are not constructed.
+    # `providerStartupBodyActive()` says which pass this is.
+    if not providerStartupBodyActive():
+      let testsBuild = cargo.test(
+        locked = true,
+        noRun = true,
+        actionId = "codetracer-ton-recorder.cargo-test-build",
+        extraInputs = @[
+          "Cargo.toml", "Cargo.lock",
+          "src", "tests"
+        ],
+        extraOutputs = @["target/debug/deps"])
 
-    # ct-print is the decoder the ct-print-backed tests run. It is built from
-    # the sibling codetracer-trace-format-nim checkout, and the tests run only
-    # after it exists: without this edge they skip, and a skip passes.
-    # POSIX-only, like the sibling recorders' decoder edge.
-    when not defined(windows):
-      const nimRoot = "../codetracer-trace-format-nim"
-      let decoderBuild = buildCtPrint(nimRoot)
-      let decoderBinary = ctPrintPath(nimRoot)
+      # ct-print is the decoder the ct-print-backed tests run. It is built from
+      # the sibling codetracer-trace-format-nim checkout, and the tests run only
+      # after it exists: without this edge they skip, and a skip passes.
+      # POSIX-only, like the sibling recorders' decoder edge.
+      #
+      # ct-print imports the trace-format Nim package's nimble `requires`
+      # (`stew`, `results`). They are compiled from the pinned sibling
+      # checkouts named here and from nowhere else: `buildCtPrint` passes
+      # `--noNimblePath` with these directories, and Reprobuild compiles Nim on
+      # a scratch HOME, so the user's `~/.nimble` (which the cargo build's
+      # `build.rs` populates) is never visible to this edge.
+      when not defined(windows):
+        const nimRoot = "../codetracer-trace-format-nim"
+        const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+        var nimDependencyDirs: seq[string] = @[]
+        for dependencyRoot in nimDependencyRoots:
+          nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+        let decoderBuild = buildCtPrint(nimRoot, nimDependencyDirs = nimDependencyDirs)
+        let decoderBinary = ctPrintPath(nimRoot)
 
-    let testsRun = cargo.test(
-      locked = true,
-      actionId = "codetracer-ton-recorder.cargo-test-run",
-      after = (when not defined(windows): @[testsBuild.action, decoderBuild]
-               else: @[testsBuild.action]),
-      extraInputs = (when not defined(windows):
-        @["Cargo.toml", "Cargo.lock",
-          "src", "tests",
-          "target/debug/deps", decoderBinary]
-        else:
-        @["Cargo.toml", "Cargo.lock",
-          "src", "tests",
-          "target/debug/deps"]))
+      let testsRun = cargo.test(
+        locked = true,
+        actionId = "codetracer-ton-recorder.cargo-test-run",
+        after = (when not defined(windows): @[testsBuild.action, decoderBuild]
+                 else: @[testsBuild.action]),
+        extraInputs = (when not defined(windows):
+          @["Cargo.toml", "Cargo.lock",
+            "src", "tests",
+            "target/debug/deps", decoderBinary]
+          else:
+          @["Cargo.toml", "Cargo.lock",
+            "src", "tests",
+            "target/debug/deps"]))
 
-    for action in [testsBuild.action, testsRun.action]:
-      appendRegisteredActionToolIdentityRefs(action.id,
-        ["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
+      for action in [testsBuild.action, testsRun.action]:
+        appendRegisteredActionToolIdentityRefs(action.id,
+          ["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
+        when defined(linux):
+          appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
+        elif defined(macosx):
+          appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
+
+      # ---- CLI-convention verification edge -----------------------------
+      #
+      # ``just test`` runs ``bash
+      # tests/verify-cli-convention-no-silent-skip.sh`` after ``cargo
+      # test``. The script asserts the recorder's ``--help`` / ``--version``
+      # surface complies with ``Recorder-CLI-Conventions.md`` (no
+      # ``--format`` leak, ``--out-dir`` / ``ct print`` present, the two
+      # ``CODETRACER_TON_RECORDER_*`` env-var fallbacks referenced in
+      # source). It is not a cargo target, so it is modelled as its own
+      # ``sh.shell`` execute edge rather than dropped — reproducing the
+      # repo's full ``just test`` set. The script itself does ``cargo build
+      # --locked --quiet`` (a no-op once the recorder is built), then runs
+      # the freshly-built debug binary via ``cargo run``; ``after`` the
+      # cargo test-build edge guarantees the crate is compiled before the
+      # script runs. Non-cacheable: the script inspects a runtime binary
+      # via automatic monitoring and asserts on ``--help`` text, so it is
+      # re-run every ``repro test`` pass (matching ``just test``).
+      let cliVerify = shell(
+        command = "bash tests/verify-cli-convention-no-silent-skip.sh",
+        actionId = "codetracer-ton-recorder.verify-cli-convention",
+        after = @[testsBuild.action],
+        extraInputs = @[
+          "tests/verify-cli-convention-no-silent-skip.sh",
+          "Cargo.toml", "Cargo.lock", "src"
+        ],
+        cacheable = false)
+
+      appendRegisteredActionToolIdentityRefs(cliVerify.id,
+        ["sh", "bash", "dirname", "grep", "cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
       when defined(linux):
-        appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
+        appendRegisteredActionToolIdentityRefs(cliVerify.id, ["gcc", "pkg-config", "openssl"])
       elif defined(macosx):
-        appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
-
-    # ---- CLI-convention verification edge -----------------------------
-    #
-    # ``just test`` runs ``bash
-    # tests/verify-cli-convention-no-silent-skip.sh`` after ``cargo
-    # test``. The script asserts the recorder's ``--help`` / ``--version``
-    # surface complies with ``Recorder-CLI-Conventions.md`` (no
-    # ``--format`` leak, ``--out-dir`` / ``ct print`` present, the two
-    # ``CODETRACER_TON_RECORDER_*`` env-var fallbacks referenced in
-    # source). It is not a cargo target, so it is modelled as its own
-    # ``sh.shell`` execute edge rather than dropped — reproducing the
-    # repo's full ``just test`` set. The script itself does ``cargo build
-    # --locked --quiet`` (a no-op once the recorder is built), then runs
-    # the freshly-built debug binary via ``cargo run``; ``after`` the
-    # cargo test-build edge guarantees the crate is compiled before the
-    # script runs. Non-cacheable: the script inspects a runtime binary
-    # via automatic monitoring and asserts on ``--help`` text, so it is
-    # re-run every ``repro test`` pass (matching ``just test``).
-    let cliVerify = shell(
-      command = "bash tests/verify-cli-convention-no-silent-skip.sh",
-      actionId = "codetracer-ton-recorder.verify-cli-convention",
-      after = @[testsBuild.action],
-      extraInputs = @[
-        "tests/verify-cli-convention-no-silent-skip.sh",
-        "Cargo.toml", "Cargo.lock", "src"
-      ],
-      cacheable = false)
-
-    appendRegisteredActionToolIdentityRefs(cliVerify.id,
-      ["sh", "bash", "dirname", "grep", "cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
-    when defined(linux):
-      appendRegisteredActionToolIdentityRefs(cliVerify.id, ["gcc", "pkg-config", "openssl"])
-    elif defined(macosx):
-      appendRegisteredActionToolIdentityRefs(cliVerify.id, ["clang", "pkg-config", "openssl"])
-    discard collect("test", @[testsRun.action, cliVerify])
+        appendRegisteredActionToolIdentityRefs(cliVerify.id, ["clang", "pkg-config", "openssl"])
+      discard collect("test", @[testsRun.action, cliVerify])
