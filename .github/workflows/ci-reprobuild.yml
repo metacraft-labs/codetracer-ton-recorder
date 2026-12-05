@@ -92,16 +92,16 @@ jobs:
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
+        id: dev-env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        env:
+          WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
           env-flavor: reprobuild
-          # reprobuild v0.2.23 (9dbf4e710d) on every leg. Unix legs build that
-          # commit from source and the step below asserts it; Windows x64
-          # installs the v0.2.23 release archive, and Windows arm64 runs that
-          # x86_64 archive under emulation.
-          repro-from-source: ${{ runner.os != 'Windows' && 'true' || 'false' }}
-          repro-version: v0.2.23
-          repro-build-pin: "9dbf4e710d7cc0b9a79a4bcd54c931afb6849dd0"
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # with the companion revisions that pinned revision locks. Windows
+          # ARM64 runs it as x64 under emulation.
           gh-token: ${{ steps.ci_token.outputs.token }}
           # A job-scoped broker re-mints the Nix GitHub credential while
           # setup and the build run, so it outlives the token's one hour.
@@ -113,14 +113,27 @@ jobs:
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      - name: Assert newly built source and helper identity
+      - name: Assert the pinned engine and helper identity
+        # setup-dev-env reports the engine it installed. It is the pin, not an
+        # override, and a source build (macOS; Linux when the binary cache
+        # misses) is a clean checkout of that commit. A Linux cache hit
+        # installs the pinned commit's Nix package, which has no checkout.
         if: runner.os != 'Windows'
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
         run: |
           set -euo pipefail
-          test "$(git -C .reprobuild-src rev-parse HEAD)" = 9dbf4e710d7cc0b9a79a4bcd54c931afb6849dd0
-          test -z "$(git -C .reprobuild-src status --porcelain)"
-          test "$(command -v repro)" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/repro"
-          test "${REPROBUILD_NIX_DAEMON_BIN}" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/reprobuild-nix-daemon"
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          test "${REPRO_ORIGIN}" = pin
+          if [ "${REPRO_INSTALL_SOURCE}" = source ]; then
+            test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
+            test -z "$(git -C .reprobuild-src status --porcelain)"
+            test "$(command -v repro)" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/repro"
+            test "${REPROBUILD_NIX_DAEMON_BIN}" = "${GITHUB_WORKSPACE}/.reprobuild-src/build/bin/reprobuild-nix-daemon"
+          fi
           test -x "${REPROBUILD_NIX_DAEMON_BIN}"
           "${REPROBUILD_NIX_DAEMON_BIN}" --help
           repro --version
@@ -177,11 +190,15 @@ jobs:
         # `repro.nim`. Verifies the primary shipping artefact (the
         # recorder binary or extension) materialises through the
         # reprobuild engine identically to `just build`.
-        run: dev-exec repro build ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '' }}
+        # Windows passes `path` explicitly: the recipe's Windows default,
+        # `tarball`, has the dev env realize the toolchain onto PATH, and the
+        # build then takes every tool from PATH, including the runner's own
+        # Chocolatey, which has no tarball realization.
+        run: dev-exec repro build ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
 
       - name: repro test
         # Materialises the `test` collection.
-        run: dev-exec repro test ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '' }}
+        run: dev-exec repro test ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
 
       # Diagnostics on failure. Three things below are load-bearing:
       #
