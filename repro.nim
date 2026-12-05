@@ -34,22 +34,28 @@ import repro_dsl_stdlib/packages/sh
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 package codetracer_ton_recorder:
-  # Declare ``path``-mode tool provisioning so the engine adopts it
-  # automatically. The nix dev shell puts cargo / rustc / nim / nimble /
-  # capnp / zstd on PATH (and pkg-config / openssl on Linux/macOS), so
-  # the weak-local PATH resolver is the right default. Without it
-  # ``repro build`` refuses to run with "typed tool provisioning is
+  # Declare the tool provisioning the engine adopts automatically. On
+  # Linux/macOS the nix dev shell puts cargo / rustc / nim / nimble / capnp
+  # / zstd on PATH (and pkg-config / openssl), so the weak-local PATH
+  # resolver is the right default. Windows has no dev shell that puts the
+  # Rust toolchain on PATH, so there the ``uses:`` packages are realized
+  # from their declared tarballs, as the header above describes. Without a
+  # default ``repro build`` refuses to run with "typed tool provisioning is
   # required for uses declarations".
-  defaultToolProvisioning "path"
+  defaultToolProvisioning (when defined(windows): tarball else: path)
 
-  # CI clones these siblings beside the checkout (.github/sibling-repos), and
-  # the clone action resolves each one from the committed lock, so the lock
-  # must pin them. No build edge declares them with `uses:`: they are pinned,
-  # not used. nim-stew and nim-results are the trace-format Nim package's
-  # nimble `requires`; the ct-print edge below compiles from these checkouts.
+  # CI clones these siblings beside the checkout (.github/sibling-repos and
+  # the `siblings:` list in cross-repo-tests.yml), and the clone actions
+  # resolve each one from the committed lock, so the lock must pin them.
+  # No build edge declares them with `uses:`: they are pinned, not used.
+  # nim-stew and nim-results are the trace-format Nim package's nimble
+  # `requires`; the ct-print edge below compiles from these checkouts.
   pinned:
+    "codetracer"
     "codetracer-trace-format"
     "codetracer-trace-format-nim"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
     "nim-stew"
     "nim-results"
 
