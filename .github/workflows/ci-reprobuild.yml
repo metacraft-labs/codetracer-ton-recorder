@@ -190,11 +190,15 @@ jobs:
         # `repro.nim`. Verifies the primary shipping artefact (the
         # recorder binary or extension) materialises through the
         # reprobuild engine identically to `just build`.
-        run: dev-exec repro build ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '' }}
+        # Windows passes `path` explicitly: the recipe's Windows default,
+        # `tarball`, has the dev env realize the toolchain onto PATH, and the
+        # build then takes every tool from PATH, including the runner's own
+        # Chocolatey, which has no tarball realization.
+        run: dev-exec repro build ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
 
       - name: repro test
         # Materialises the `test` collection.
-        run: dev-exec repro test ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '' }}
+        run: dev-exec repro test ${{ runner.os != 'Windows' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
 
       # Diagnostics on failure. Three things below are load-bearing:
       #
