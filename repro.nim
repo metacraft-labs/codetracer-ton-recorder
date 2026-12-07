@@ -173,9 +173,14 @@ package codetracer_ton_recorder:
       let decoderBuild = buildCtPrint(nimRoot)
       let decoderBinary = ctPrintPath(nimRoot)
 
+    # The variable turns a missing ct-print into a failure on every platform,
+    # as in `just test`: where no decoder edge builds it (Windows, above), the
+    # run fails and names the missing decoder instead of passing without
+    # decoding a trace (tests/common/mod.rs).
     let testsRun = cargo.test(
       locked = true,
       actionId = "codetracer-ton-recorder.cargo-test-run",
+      extraEnv = @[("CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT", "1")],
       after = (when not defined(windows): @[testsBuild.action, decoderBuild]
                else: @[testsBuild.action]),
       extraInputs = (when not defined(windows):

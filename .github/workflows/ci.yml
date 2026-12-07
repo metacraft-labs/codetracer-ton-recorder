@@ -24,8 +24,61 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # `just lint` and `just test` on every leg. `test` prints the job's
+  # `TEST-COUNTS:` line; it also covers `test-rust` (the same `cargo test`)
+  # and `verify-rust-floor` (the script `test` runs).
   ci:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@dev
     with:
       prepare-recipe: prepare-ci
     secrets: inherit
+
+  # `just verify-package` for every OS packaging channel, strict: a missing
+  # tool or a missing artifact fails instead of printing SKIP. deb and rpm are
+  # built first, from the debug binary (the checks read package metadata, not
+  # the binary). One leg is enough: the manifests are the same on every
+  # platform, and dpkg-deb/rpmbuild are Linux tools.
+  packaging:
+    name: Verify the OS packaging channels
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Prepare (recorder-specific)
+        run: dev-exec just prepare-ci
+
+      - name: Build the recorder
+        run: dev-exec just build
+
+      - name: Build and verify the packages
+        env:
+          CT_VERIFY_STRICT: "1"
+          CT_PACKAGING_CHANNELS: deb,rpm
+          CT_RECORDER_BINARY: ${{ github.workspace }}/target/debug/codetracer-ton-recorder
+        run: |
+          nix shell --inputs-from . nixpkgs#dpkg nixpkgs#rpm nixpkgs#ruby --command \
+            dev-exec bash -euo pipefail -c '
+              bash packaging/build-all.sh
+              for channel in homebrew nix aur deb rpm scoop chocolatey; do
+                just verify-package "$channel"
+              done
+            '

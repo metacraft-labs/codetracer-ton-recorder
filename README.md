@@ -64,7 +64,33 @@ Test programs live in `test-programs/tolk/`. Run the test suite with:
 
 ```bash
 cargo test
+# or, with the ct-print build and the CLI and toolchain-floor checks:
+just test
 ```
+
+`just test` fails, rather than skipping the trace-decoding tests, when it
+cannot build `ct-print`. It prints a `TEST-COUNTS: executed=N passed=N
+failed=N skipped=N` line at the end, as every CI test job that runs `cargo`
+or WebdriverIO does.
+
+#### What CI runs
+
+| Recipe or suite | Where |
+|---|---|
+| `just lint`, `just test` (which covers `test-rust` and `verify-rust-floor`) | `ci.yml`, every change, Linux x64/arm64 and macOS arm64 |
+| `verify-package` for every channel (deb and rpm built first) | `ci.yml`, every change, Linux x64 |
+| `repro build`, `repro test` | `ci-reprobuild.yml`, every change, Linux, macOS and Windows |
+| WebdriverIO smoke and deep tests in the VS Code extension | `cross-repo-tests.yml`, every change |
+
+`repro test` reports the build graph rather than per-test results, so the
+`ci-reprobuild.yml` jobs carry no `TEST-COUNTS:` line.
+
+Not run by CI: `build-package nix`, because the generated
+`packaging/nix/default.nix` builds from the source tree alone and the crate's
+path dependencies on `../codetracer-trace-format` are outside it
+(`verify-package nix` checks only that the derivation exists), and the
+`publish-*` workflows, which run on a release tag and need the package
+registries' credentials.
 
 ### Environment variables
 

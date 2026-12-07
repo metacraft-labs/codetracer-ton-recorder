@@ -48,6 +48,9 @@
             pkgs.rustfmt
             pkgs.clippy
             pkgs.pkg-config
+            # The body of the `verify-package` / `bump-version` recipes, which
+            # CI runs through this shell (ci.yml's packaging job).
+            pkgs.python3
           ];
 
           # `cargo <subcommand>` looks for `cargo-<subcommand>` in

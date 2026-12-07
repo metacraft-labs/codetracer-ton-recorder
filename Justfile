@@ -18,8 +18,11 @@ build-decoder:
 # The ct-print-backed tests skip, and a skipped test passes, when ct-print is
 # missing. `test` builds it first and forbids the skip (tests/common/mod.rs), so
 # the shared recorder CI and a local `just test` both assert on the decoded trace.
+# The test output is summarised as a `TEST-COUNTS:` line, which CI logs carry.
+# `test-rust` is the same `cargo test` without the ct-print build and the
+# script checks, for a quick local run; CI runs `test`, which covers it.
 test: build-decoder
-  CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 cargo test --locked
+  CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 bash .github/scripts/test-counts.sh run -- cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
   bash tests/verify-rust-floor-matches-dependencies.sh
 
