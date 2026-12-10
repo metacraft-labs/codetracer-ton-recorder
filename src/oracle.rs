@@ -17,10 +17,15 @@
 //!    is compared);
 //! 2. **stack** — the whole stack before the instruction. Integers and nulls
 //!    are compared exactly; cells, slices and builders by the representation
-//!    hash of their contents (the node prints them as BoCs); continuations
-//!    and tuples by type only, because the node's rendering of them includes
-//!    its own `c7` context, which the two VMs build differently and the
-//!    programs under test do not read;
+//!    hash of their contents (the node prints them as BoCs); tuples item by
+//!    item; continuations by type only, because the node's rendering of one
+//!    is a BoC of its whole state, `c7` included, which the two VMs build
+//!    differently and the programs under test do not read. A tuple the node
+//!    prints as a Lisp-style list, `(a b …)`, is compared by type only.
+//!    The node cuts a log line at about 128 KiB, which a continuation's
+//!    rendering can reach; on such a step only the values the line still
+//!    holds, from the bottom of the stack, are compared, and the report
+//!    counts these steps;
 //! 3. **gas** — the gas remaining after the instruction;
 //!
 //! then the number of steps, the exit code and the gas used. The first
@@ -142,8 +147,13 @@ fn normalize_node_token(tok: &str) -> String {
     if tok == "()" {
         return "null".into();
     }
-    if tok.starts_with('(') || tok.starts_with('[') {
-        return "Tuple".into();
+    if let Some(inner) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return tuple_of(split_stack(inner).iter().map(|t| normalize_node_token(t)));
+    }
+    if tok.starts_with('(') {
+        // The node prints a tuple that forms a Lisp-style list as `(a b …)`,
+        // flattening its nesting. Its items are not compared.
+        return LIST.into();
     }
     tok.to_string()
 }
@@ -249,10 +259,29 @@ pub fn normalize_ours(v: &RcStackValue) -> String {
     if v.as_cont().is_some() {
         return "Cont".into();
     }
-    if v.as_tuple().is_some() {
-        return "Tuple".into();
+    if let Some(items) = v.as_tuple() {
+        return tuple_of(items.iter().map(normalize_ours));
     }
     format!("{}", v.display_list())
+}
+
+/// A tuple's normalized rendering: its items, in order.
+fn tuple_of(items: impl Iterator<Item = String>) -> String {
+    format!("[{}]", items.collect::<Vec<_>>().join(" "))
+}
+
+/// The node's rendering of a tuple printed as a list, whose items are not
+/// compared.
+const LIST: &str = "List";
+
+/// Whether our normalized stack matches the node's, item by item. A tuple
+/// the node printed as a list matches any tuple of ours.
+fn stacks_match(ours: &[String], node: &[String]) -> bool {
+    ours.len() == node.len()
+        && ours
+            .iter()
+            .zip(node)
+            .all(|(o, n)| o == n || (n == LIST && o.starts_with('[')))
 }
 
 fn b64(cell: &Cell) -> String {
@@ -291,8 +320,13 @@ pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
     }
     Ok(NodeRun {
         steps: parse_vm_log(doc["vmLog"].as_str().unwrap_or("")),
-        exit_code: doc["exitCode"].as_i64().unwrap_or(i64::MIN) as i32,
-        gas_used: doc["gasUsed"].as_u64().unwrap_or(u64::MAX),
+        exit_code: doc["exitCode"]
+            .as_i64()
+            .and_then(|c| i32::try_from(c).ok())
+            .ok_or_else(|| eyre!("the node emulator reported no exit code: {doc}"))?,
+        gas_used: doc["gasUsed"]
+            .as_u64()
+            .ok_or_else(|| eyre!("the node emulator reported no gas used: {doc}"))?,
     })
 }
 
@@ -345,9 +379,9 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
         let stack: Vec<String> = o.stack.iter().map(normalize_ours).collect();
         let comparable = if n.stack_truncated {
             report.partial_stacks += 1;
-            stack.len() > n.stack.len() && stack[..n.stack.len()] == n.stack[..]
+            stack.len() > n.stack.len() && stacks_match(&stack[..n.stack.len()], &n.stack)
         } else {
-            stack == n.stack
+            stacks_match(&stack, &n.stack)
         };
         if !comparable {
             report.first_disagreement = Some(differ(

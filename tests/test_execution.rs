@@ -257,6 +257,7 @@ fn oracle_corpus() -> Vec<(PathBuf, RecordOptions, String)> {
 
 #[test]
 fn test_the_oracle_runs_and_can_disagree() {
+    let mut tuple_arms = 0;
     for (program, options, label) in oracle_corpus() {
         let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
         let params = exec_params(&compiled, &options).unwrap();
@@ -309,7 +310,70 @@ fn test_the_oracle_runs_and_can_disagree() {
             .as_ref()
             .expect("moved step noticed");
         assert_eq!((d.step, d.field), (k, "position"), "{label}: {report}");
+
+        // The gas left after step k is off by one: the gas remaining before
+        // the next step, or, after the last, the run's gas used.
+        let mut costly = observed.steps.clone();
+        let mut costly_run = run.clone();
+        match costly.get_mut(k + 1) {
+            Some(next) => next.gas_remaining -= 1,
+            None => costly_run.gas_used += 1,
+        }
+        let report = oracle::compare(&costly, &costly_run, &node);
+        let d = report.first_disagreement.as_ref().expect("gas noticed");
+        assert_eq!((d.step, d.field), (k, "gas"), "{label}: {report}");
+
+        // One step too many, at the end (where the node stopped).
+        let mut longer = observed.steps.clone();
+        let mut extra = longer.last().unwrap().clone();
+        extra.gas_remaining = observed.steps[0].gas_remaining - run.gas_used as i64;
+        longer.push(extra);
+        let report = oracle::compare(&longer, &run, &node);
+        let d = report
+            .first_disagreement
+            .as_ref()
+            .expect("extra step noticed");
+        assert_eq!(d.field, "steps", "{label}: {report}");
+
+        // A different exit code.
+        let mut failed = run.clone();
+        failed.exit_code += 1;
+        let report = oracle::compare(&observed.steps, &failed, &node);
+        let d = report
+            .first_disagreement
+            .as_ref()
+            .expect("exit code noticed");
+        assert_eq!(d.field, "exit_code", "{label}: {report}");
+
+        // An item inside a tuple changed, where the node prints the tuple's
+        // items (it prints a Lisp-style list without them).
+        let tuple_at = observed.steps.iter().enumerate().find_map(|(i, step)| {
+            let slot = step.stack.iter().position(|v| {
+                v.as_tuple()
+                    .is_some_and(|t| t.first().is_some_and(|x| x.as_int().is_some()))
+            })?;
+            let printed = node.steps[i].stack.get(slot)?;
+            printed.starts_with('[').then_some((i, slot))
+        });
+        if let Some((i, slot)) = tuple_at {
+            let mut altered = observed.steps.clone();
+            let mut items: Vec<_> = altered[i].stack[slot].as_tuple().unwrap().to_vec();
+            items[0] = tycho_vm::SafeRc::new_dyn_value(BigInt::from(424242));
+            altered[i].stack[slot] = tycho_vm::SafeRc::new_dyn_value(items);
+            let report = oracle::compare(&altered, &run, &node);
+            let d = report
+                .first_disagreement
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: a changed tuple item went unnoticed"));
+            assert_eq!((d.step, d.field), (i, "stack"), "{label}: {report}");
+            tuple_arms += 1;
+        }
     }
+    eprintln!("tuple arms: {tuple_arms}");
+    assert!(
+        tuple_arms >= 1,
+        "the corpus puts a tuple of ints on the stack"
+    );
 }
 
 #[test]
