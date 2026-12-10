@@ -1098,7 +1098,7 @@ fn test_tuples_structs_test_value_kinds_present() {
 /// `var b = beginCell();` shape now parses and binds the result to
 /// `Value::Builder`; `set_data` / `get_data` round-trip through the
 /// recorder's shadow `storage_data` slot and emit `EventLogKind::Write` /
-/// `EventLogKind::Read` io_events tagged `"TolkStorage"`.
+/// `EventLogKind::Read` io_events tagged `"TonSetData"` / `"TonGetData"`.
 #[test]
 fn test_cell_ops_test_via_ct_print_full() {
     let Some((doc, source_path)) =
@@ -1145,7 +1145,7 @@ fn test_cell_ops_test_via_ct_print_full() {
     // 4 program calls + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     // `set_data(c)` and `get_data()` each register a single io_event
-    // tagged `"TolkStorage"` (Write / Read respectively) in
+    // (Write tagged `"TonSetData"` / Read tagged `"TonGetData"`) in
     // `storage_roundtrip()`.
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -1256,6 +1256,25 @@ fn test_cell_ops_test_storage_io_events() {
     assert!(
         counts["io_events"].as_u64().unwrap_or(0) >= 2,
         "expected >=2 io_events (set_data + get_data); counts={counts}"
+    );
+    // `set_data(c)` is a Write tagged `TonSetData`, `get_data()` a Read
+    // tagged `TonGetData`, each carrying the cell it wrote or read.
+    let io: Vec<(&str, &str, &str)> = events_of_kind(&doc, "io")
+        .into_iter()
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            ("Write", "TonSetData", "set_data: Cell([99])"),
+            ("Read", "TonGetData", "get_data: Cell([99])"),
+        ],
     );
 
     // The `loaded` binding (decode_payload + storage_roundtrip) should
@@ -1486,25 +1505,20 @@ fn test_arg_passing_test_via_ct_print_full() {
 // --- persistent_storage_test.tolk ------------------------------------------
 
 /// Records `persistent_storage_test.tolk` and pins the canonical
-/// Tolk persistent-storage idiom: a `Storage` struct + `load_data()`
-/// / `save_data()` round-trip.  This is the most common real-world
-/// TON contract shape (counter, jetton-wallet, NFT-item, ...) — every
-/// production contract opens with `load_data()`, mutates a `Storage`,
-/// and closes with `save_data()`.
+/// Tolk persistent-storage idiom: a typed `Storage` struct
+/// (`owner: address; balance: coin; counter: int`) and the contract's
+/// own `load_data()` / `save_data()` helpers, which decode and encode
+/// it through `get_data()` / `set_data()`.  This is the most common
+/// real-world TON contract shape (counter, jetton-wallet, NFT-item,
+/// ...) — every production contract opens with `load_data()`,
+/// mutates a `Storage`, and closes with `save_data()`.
 ///
-/// The recorder treats `load_data` / `save_data` as the canonical
-/// names for `EventLogKind::Read` / `EventLogKind::Write` events on
-/// the `"TolkStorage"` channel.  The shadow `storage_data` slot
-/// carries the most recently saved Cell payload so the
-/// load-mutate-save flow round-trips through the same int-only
-/// `storeInt` / `loadInt` machinery as `cell_ops_test.tolk`.  This
-/// fixture additionally exercises:
-///   * struct values flowing through a function return
-///     (`load_state` returns `Storage`),
-///   * struct values passed as arguments through a `save_state(st)`
-///     call site (enabled by the M10 arg-passing extension), and
-///   * field access on a struct passed as a parameter
-///     (`st.counter`, `st.owner` inside `save_state`).
+/// The user-defined `load_data` / `save_data` run as ordinary frames;
+/// the `get_data()` / `set_data()` primitives inside them emit
+/// `EventLogKind::Read` / `EventLogKind::Write` io_events tagged
+/// `"TonGetData"` / `"TonSetData"` whose text is the typed cell.  The
+/// shadow `storage_data` slot carries the most recently saved cell so
+/// the seed / load / mutate / save flow round-trips.
 #[test]
 fn test_persistent_storage_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1530,19 +1544,19 @@ fn test_persistent_storage_test_via_ct_print_full() {
             "<toplevel>",
             "main",
             "compute",
+            "save_data",
             "bump_counter",
-            "load_state",
-            "save_state"
+            "load_data"
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(29), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    // Three io_events: one save_data in compute() (the seed write),
-    // one load_data inside load_state(), and one save_data inside
-    // save_state().
+    assert_eq!(counts["steps"].as_u64(), Some(19), "steps; counts={counts}");
+    // 5 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    // Three io_events: the seed `set_data` (via save_data in
+    // compute()), the `get_data` inside load_data(), and the
+    // `set_data` inside the second save_data().
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(3),
@@ -1550,8 +1564,8 @@ fn test_persistent_storage_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 29 steps + 5 call_entry + 5 call_exit + 3 io = 42 events.
-    assert_eq!(events.len(), 42, "events.len()");
+    // 19 steps + 6 call_entry + 6 call_exit + 3 io = 34 events.
+    assert_eq!(events.len(), 34, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -1559,29 +1573,29 @@ fn test_persistent_storage_test_via_ct_print_full() {
         vec![
             "<toplevel>".to_string(),
             "compute".to_string(),
+            "save_data".to_string(),
             "bump_counter".to_string(),
-            "load_state".to_string(),
-            "save_state".to_string(),
+            "load_data".to_string(),
+            "save_data".to_string(),
         ],
     );
 
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
-            "load_state".to_string(),
-            "save_state".to_string(),
+            "save_data".to_string(),
+            "load_data".to_string(),
+            "save_data".to_string(),
             "bump_counter".to_string(),
             "compute".to_string(),
             "<toplevel>".to_string(),
         ],
     );
 
-    // Per-binding (varname, ValueRecord::kind) trail.  Cell / Slice /
-    // Builder shapes surface as Raw (the recorder doesn't model the
-    // bit-level cell wire format, but the int round-trip is what the
-    // fixture exercises).  Struct shapes carry the full `Storage`
-    // payload (`counter`, `owner`).  Bridge bindings between caller
-    // and callee scopes carry the same shape as the return value.
+    // Per-binding (varname, ValueRecord::kind) trail.  The data-cell
+    // slice surfaces as Raw; `Storage` values (and the `address`
+    // inside them) as Struct.  `st` is bound when load_data() returns,
+    // so it is recorded at the next step alongside `current`.
     let var_kinds: Vec<(String, String)> = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -1602,103 +1616,94 @@ fn test_persistent_storage_test_via_ct_print_full() {
     assert_eq!(
         var_kinds,
         vec![
-            // compute(): seed the storage cell with counter=7, owner=42.
-            ("seed_b".into(), "Raw".into()),
-            ("seed_b1".into(), "Raw".into()),
-            ("seed_b2".into(), "Raw".into()),
-            ("seed_c".into(), "Raw".into()),
-            // load_state(): read seed, parse, build Storage struct.
-            ("raw".into(), "Raw".into()),
-            ("s".into(), "Raw".into()),
+            // compute(): the seed Storage.
+            ("seed".into(), "Struct".into()),
+            // save_data(seed): formal `s`.
+            ("s".into(), "Struct".into()),
+            // load_data(): data slice, then the three fields.
+            ("ds".into(), "Raw".into()),
+            ("owner".into(), "Struct".into()),
+            ("balance".into(), "Int".into()),
             ("counter".into(), "Int".into()),
-            ("owner".into(), "Int".into()),
-            ("st".into(), "Struct".into()),
-            // bump_counter(): receive Storage, increment counter,
-            // construct updated Storage, save it.
+            // bump_counter(): the loaded Storage, the bumped counter
+            // and the updated Storage.
             ("st".into(), "Struct".into()),
             ("current".into(), "Int".into()),
             ("next".into(), "Int".into()),
             ("updated".into(), "Struct".into()),
-            // save_state(updated): formal `st` bound to the actual
-            // Storage struct (only possible thanks to the M10 arg-
-            // passing extension).
-            ("st".into(), "Struct".into()),
-            ("b".into(), "Raw".into()),
-            ("b1".into(), "Raw".into()),
-            ("b2".into(), "Raw".into()),
-            ("c".into(), "Raw".into()),
-            ("saved_marker".into(), "Int".into()),
-            // Back in bump_counter: ack of save_state's int return.
-            ("ack".into(), "Int".into()),
+            // save_data(updated): formal `s`.
+            ("s".into(), "Struct".into()),
             // Back in compute: bumped = bump_counter's int return.
             ("bumped".into(), "Int".into()),
         ],
     );
 
-    // Spot-check the round-tripped int payloads in the slice loads.
-    let counter_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "counter")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(counter_vals, vec![7]);
-
-    let owner_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "owner")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(owner_vals, vec![42]);
-
+    // Spot-check the round-tripped int payloads.
+    let ints_of = |names: &[&str]| -> Vec<i64> {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "step")
+            .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+            .filter(|v| names.iter().any(|n| v["varname"] == *n))
+            .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
+            .collect()
+    };
+    assert_eq!(ints_of(&["counter"]), vec![7]);
+    assert_eq!(ints_of(&["balance"]), vec![2_000_000_000]);
     // `next` (the incremented counter) and `bumped` (the final
     // return) must both carry the on-chain answer 8.
-    let next_vals: Vec<i64> = events
+    assert_eq!(ints_of(&["next", "bumped"]), vec![8, 8]);
+
+    // Pin the io_event stream so a regression in the storage-channel
+    // tags or payloads surfaces immediately.  Order: seed write, then
+    // the load inside load_data, then the save of the bumped Storage.
+    let io: Vec<(&str, &str, &str)> = events
         .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "next" || v["varname"] == "bumped")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+            )
+        })
         .collect();
-    assert_eq!(next_vals, vec![8, 8]);
+    assert_eq!(
+        io,
+        vec![
+            (
+                "Write",
+                "TonSetData",
+                "set_data: Cell([addr(0, 48879), coins(2000000000), 7])"
+            ),
+            (
+                "Read",
+                "TonGetData",
+                "get_data: Cell([addr(0, 48879), coins(2000000000), 7])"
+            ),
+            (
+                "Write",
+                "TonSetData",
+                "set_data: Cell([addr(0, 48879), coins(2000000000), 8])"
+            ),
+        ],
+    );
 
-    // Pin the io_event text so a regression in the storage-channel
-    // metadata surfaces immediately.  Order: seed write in compute,
-    // then load inside load_state, then save inside save_state.
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(io_events.len(), 3);
-    assert_eq!(
-        io_events[0]["text"].as_str(),
-        Some("save_data: Cell([7, 42])")
-    );
-    assert_eq!(
-        io_events[1]["text"].as_str(),
-        Some("load_data: Cell([7, 42])")
-    );
-    assert_eq!(
-        io_events[2]["text"].as_str(),
-        Some("save_data: Cell([8, 42])")
-    );
-
-    // load_state's return value must be the full Storage struct.
-    let load_state_exit = events
+    // load_data's return value must be the full Storage struct.
+    let load_data_exit = events
         .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "load_state")
-        .expect("load_state call_exit");
-    let rv = &load_state_exit["return_value"];
+        .find(|e| e["kind"] == "call_exit" && e["function"] == "load_data")
+        .expect("load_data call_exit");
+    let rv = &load_data_exit["return_value"];
     assert_eq!(rv["kind"].as_str(), Some("Struct"));
     let fields = rv["field_values"].as_array().expect("field_values");
-    assert_eq!(fields.len(), 2);
-    assert_eq!(fields[0]["i"].as_i64(), Some(7));
-    assert_eq!(fields[1]["i"].as_i64(), Some(42));
+    assert_eq!(fields.len(), 3);
+    assert_eq!(struct_ints(&fields[0]), vec![0, 48879]);
+    assert_eq!(fields[1]["i"].as_i64(), Some(2_000_000_000));
+    assert_eq!(fields[2]["i"].as_i64(), Some(7));
 
-    // The other three returns are all Ints; pin the values:
-    //   save_state -> 1 (saved_marker)
-    //   bump_counter -> 8 (next)
-    //   compute -> 8 (bumped)
+    // The other returns: save_data is void; bump_counter and compute
+    // return the bumped counter.
     let int_returns: Vec<(String, i64)> = program_call_exits(&doc)
         .iter()
         .filter_map(|e| {
@@ -1710,11 +1715,7 @@ fn test_persistent_storage_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         int_returns,
-        vec![
-            ("save_state".into(), 1),
-            ("bump_counter".into(), 8),
-            ("compute".into(), 8),
-        ],
+        vec![("bump_counter".into(), 8), ("compute".into(), 8),],
     );
 }
 
@@ -5909,6 +5910,101 @@ fn test_builder_refs_test_cell_slice_payloads() {
     assert_eq!(ints("marker"), vec![200], "s.loadInt(32)");
     assert_eq!(ints("inner_val"), vec![101], "sub_s.loadInt(32)");
     assert_eq!(ints("combined"), vec![301]);
+}
+
+/// The contract's own `load_data()` / `save_data()` run as frames of
+/// their own, and the `get_data()` / `set_data()` inside them produce
+/// `TonGetData` / `TonSetData` io_events whose text is the full typed
+/// `Storage` payload: the address, the coins and the int, in field
+/// order, as each `save_data` call received them and as `load_data`
+/// decodes them back into the same `Storage`.
+#[test]
+fn test_persistent_storage_test_struct_payload() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_persistent_storage_test_struct_payload",
+        "persistent_storage_test.tolk",
+    ) else {
+        return;
+    };
+
+    let address = |hash: i64| {
+        serde_json::json!({
+            "kind": "Struct",
+            "field_values": [
+                {"kind": "Int", "i": 0, "type": "int"},
+                {"kind": "Int", "i": hash, "type": "int"},
+            ],
+            "type": "TolkAddress",
+        })
+    };
+    let storage = |counter: i64| {
+        serde_json::json!({
+            "kind": "Struct",
+            "field_values": [
+                address(48879),
+                {"kind": "Int", "i": 2_000_000_000, "type": "coin"},
+                {"kind": "Int", "i": counter, "type": "int"},
+            ],
+            "type": "Storage",
+        })
+    };
+    // The cell text a `Storage` encodes to: its fields in order, each
+    // by kind.
+    let payload = |s: &serde_json::Value| -> String {
+        let f = s["field_values"].as_array().expect("Storage fields");
+        let owner = struct_ints(&f[0]);
+        format!(
+            "Cell([addr({}, {}), coins({}), {}])",
+            owner[0],
+            owner[1],
+            f[1]["i"].as_i64().expect("balance"),
+            f[2]["i"].as_i64().expect("counter")
+        )
+    };
+    let io = events_of_kind(&doc, "io");
+    assert_eq!(io.len(), 3, "io events: {io:?}");
+    // The io event raised inside `frame`, which must be its only one.
+    let event_in = |frame: &serde_json::Value| -> &serde_json::Value {
+        let first = frame["entry_step"].as_i64().expect("entry_step");
+        let last = frame["exit_step"].as_i64().expect("exit_step");
+        let inside: Vec<_> = io
+            .iter()
+            .filter(|e| (first..=last).contains(&e["step_id"].as_i64().expect("step_id")))
+            .collect();
+        assert_eq!(inside.len(), 1, "one io event in {frame}");
+        inside[0]
+    };
+
+    // Each save_data(s) writes the Storage it received.
+    let saves = call_entries_of(&doc, "save_data");
+    assert_eq!(saves.len(), 2, "save_data calls");
+    for (call, counter) in saves.iter().zip([7, 8]) {
+        let s = named_types(&doc, &call["args"][0]["value"]);
+        assert_eq!(call["args"][0]["varname"], "s");
+        assert_eq!(s, storage(counter), "save_data(s) actual");
+        let event = event_in(call);
+        assert_eq!(event["io_kind"], "Write", "{event}");
+        assert_eq!(event["metadata"], "TonSetData", "{event}");
+        assert_eq!(
+            event["text"],
+            format!("set_data: {}", payload(&s)),
+            "{event}"
+        );
+    }
+
+    // load_data() reads the seed back and decodes the same Storage.
+    let loads = call_entries_of(&doc, "load_data");
+    assert_eq!(loads.len(), 1, "load_data calls");
+    let loaded = named_types(&doc, &call_exit_of(&doc, loads[0])["return_value"]);
+    assert_eq!(loaded, storage(7), "load_data() return");
+    let event = event_in(loads[0]);
+    assert_eq!(event["io_kind"], "Read", "{event}");
+    assert_eq!(event["metadata"], "TonGetData", "{event}");
+    assert_eq!(
+        event["text"],
+        format!("get_data: {}", payload(&loaded)),
+        "{event}"
+    );
 }
 
 // ===========================================================================

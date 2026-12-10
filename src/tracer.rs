@@ -1725,10 +1725,10 @@ impl TolkTracer {
     /// of the resolver chain.
     ///
     /// `set_data(c)` and `get_data()` register an io_event each
-    /// (`EventLogKind::Write` / `EventLogKind::Read`, metadata
-    /// `"TolkStorage"`) so the canonical-CTFS trace surfaces TON
-    /// persistent-storage interactions on the same channel as the
-    /// rest of the recorder ecosystem.
+    /// (`EventLogKind::Write` tagged `"TonSetData"` / `EventLogKind::Read`
+    /// tagged `"TonGetData"`) whose text carries the cell's typed
+    /// payload, so the trace shows every read and write of the
+    /// contract's persistent data cell and what it held.
     fn try_eval_ton_call(
         &mut self,
         expr: &str,
@@ -1738,15 +1738,16 @@ impl TolkTracer {
     ) -> Result<Option<Value>> {
         let expr = expr.trim();
 
-        // Global helpers: `beginCell()`, `get_data()`/`load_data()`,
-        // `set_data(<expr>)`/`save_data(<expr>)`.  `load_data` /
-        // `save_data` are the canonical Tolk names for TON persistent
-        // storage (see the per-contract `Storage` struct idiom in
-        // `persistent_storage_test.tolk`); `get_data` / `set_data`
-        // are their legacy FunC-era aliases.  Both surface as the
-        // same Read / Write io_events tagged `"TolkStorage"` so the
-        // frontend's storage panel doesn't need to know which name
-        // the source happens to use.
+        // Global helpers: `beginCell()`, `get_data()`,
+        // `set_data(<expr>)`.  A contract usually wraps the data-cell
+        // primitives in its own `load_data()` / `save_data()` that
+        // decode and encode a `Storage` struct (see
+        // `persistent_storage_test.tolk`); those run as ordinary
+        // functions.  Only when the program defines no function of
+        // that name is `load_data()` / `save_data(<cell>)` read as
+        // another spelling of `get_data()` / `set_data(<cell>)`.  Both
+        // surface as the same Read / Write io_events tagged
+        // `"TonGetData"` / `"TonSetData"`.
         if let Some((name, args)) = parse_call_with_args(expr) {
             // TVM context primitives backed by continuation register
             // c7.  The TVM whitepaper §5 defines these as
@@ -1785,7 +1786,10 @@ impl TolkTracer {
             if name == "beginCell" && args.is_empty() {
                 return Ok(Some(Value::Builder(CellData::default())));
             }
-            if (name == "get_data" || name == "load_data") && args.is_empty() {
+            let primitive = |builtin: &str, alias: &str| {
+                name == builtin || (name == alias && !func_map.contains_key(alias))
+            };
+            if primitive("get_data", "load_data") && args.is_empty() {
                 let data = match &self.storage_data {
                     Some(Value::Cell(data)) | Some(Value::Builder(data)) => data.clone(),
                     _ => CellData::default(),
@@ -1794,12 +1798,12 @@ impl TolkTracer {
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::Read,
-                    "TolkStorage",
+                    "TonGetData",
                     &format!("{name}: {summary}"),
                 );
                 return Ok(Some(Value::Cell(data)));
             }
-            if (name == "set_data" || name == "save_data") && args.len() == 1 {
+            if primitive("set_data", "save_data") && args.len() == 1 {
                 if let Some(val) = self.eval_expr_to_value(&args[0], env, source_path, func_map)? {
                     let summary = match &val {
                         Value::Cell(data) => format_cell("Cell", data),
@@ -1809,7 +1813,7 @@ impl TolkTracer {
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Write,
-                        "TolkStorage",
+                        "TonSetData",
                         &format!("{name}: {summary}"),
                     );
                     self.storage_data = Some(val);
