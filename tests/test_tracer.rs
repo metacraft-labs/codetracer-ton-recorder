@@ -1696,16 +1696,16 @@ fn test_persistent_storage_test_via_ct_print_full() {
 
 /// Records `contract_entrypoints_test.tolk` and pins the recorder's
 /// handling of Tolk's actual on-chain entry-point hooks
-/// (`onInternalMessage` / `onExternalMessage`).  Pre-M10 the recorder
-/// hard-failed on any program without `main()`; production TON
+/// (`onInternalMessage` / `onExternalMessage`).  Production TON
 /// contracts never declare `main()`, so this fixture covers the
 /// canonical real-world shape end-to-end.
 ///
-/// The recorder synthesises `int(0)` actuals for every formal so the
-/// body executes without needing a representative message payload.
-/// The first declared hook merges into <toplevel> at depth 0; the
-/// second runs as a normal nested call.  Helpers invoked from each
-/// hook still go through the regular call_entry / call_exit pipeline.
+/// The recorder synthesises `int(0)` actuals for every `int` formal so
+/// the body executes without needing a representative message payload.
+/// Each hook opens its own frame directly under `<toplevel>`, internal
+/// before external.  Helpers invoked from each hook — including the
+/// `@method_id(110)` get-method `owner()` — go through the regular
+/// call_entry / call_exit pipeline one level deeper.
 #[test]
 fn test_contract_entrypoints_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1727,15 +1727,17 @@ fn test_contract_entrypoints_test_via_ct_print_full() {
     // `<toplevel>` root the writer's `start` registers (see the
     // "`<toplevel>` root frame" note above), so the rest of the order
     // matches the dispatch sequence:
-    //   1. onInternalMessage (first entry, merged into <toplevel>)
-    //   2. handle_internal (called from onInternalMessage)
-    //   3. onExternalMessage (second entry, regular call)
-    //   4. handle_external (called from onExternalMessage)
+    //   1. onInternalMessage (first hook)
+    //   2. owner (get-method called from onInternalMessage)
+    //   3. handle_internal (called from onInternalMessage)
+    //   4. onExternalMessage (second hook)
+    //   5. handle_external (called from onExternalMessage)
     assert_eq!(
         functions,
         vec![
             "<toplevel>",
             "onInternalMessage",
+            "owner",
             "handle_internal",
             "onExternalMessage",
             "handle_external",
@@ -1743,13 +1745,10 @@ fn test_contract_entrypoints_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
-    // Four calls: the `<toplevel>` root frame, handle_internal (from
-    // merged-into-<toplevel> onInternalMessage), onExternalMessage (the
-    // second entry as a regular call), and handle_external (from
-    // onExternalMessage).  onInternalMessage itself doesn't appear as a
-    // call because it's merged into <toplevel>.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
+    // Six calls: the `<toplevel>` root frame, the two hooks, and the
+    // three helpers they call (owner, handle_internal, handle_external).
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1757,14 +1756,16 @@ fn test_contract_entrypoints_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 10 steps + 4 call_entry + 4 call_exit = 18 events.
-    assert_eq!(events.len(), 18, "events.len()");
+    // 12 steps + 6 call_entry + 6 call_exit = 24 events.
+    assert_eq!(events.len(), 24, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             "<toplevel>".to_string(),
+            "onInternalMessage".to_string(),
+            "owner".to_string(),
             "handle_internal".to_string(),
             "onExternalMessage".to_string(),
             "handle_external".to_string(),
@@ -1774,50 +1775,84 @@ fn test_contract_entrypoints_test_via_ct_print_full() {
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
+            "owner".to_string(),
             "handle_internal".to_string(),
+            "onInternalMessage".to_string(),
             "handle_external".to_string(),
             "onExternalMessage".to_string(),
             "<toplevel>".to_string(),
         ],
     );
 
-    // Synthetic-zero arg trail: every formal binds to 0; arithmetic
-    // proceeds normally on top.  `amount=0` in handle_internal →
-    // `doubled=0`, `ack=1`.  `seq=0` in handle_external → `bumped=10`.
+    // Per-step variable trail.  Synthetic-zero args: every `int`
+    // formal binds to 0; arithmetic proceeds normally on top.
+    // `amount=0` in handle_internal → `doubled=0`, `ack=1`.  `seq=0` in
+    // handle_external → `bumped=10`.  `boss` is the `address` the
+    // get-method returns (`myAddress()`, workchain 0, hash 0xBEEF).
+    let trail: Vec<(String, serde_json::Value)> = events_of_kind(&doc, "step")
+        .into_iter()
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            let name = v["varname"].as_str().expect("varname").to_string();
+            (name, named_types(&doc, &v["value"]))
+        })
+        .collect();
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
     assert_eq!(
-        observed_int_vars(&doc),
+        trail,
         vec![
+            // onInternalMessage(amount=0).
+            ("amount".into(), int(0)),
+            // boss = owner().
+            (
+                "boss".into(),
+                serde_json::json!({
+                    "kind": "Struct",
+                    "field_values": [int(0), int(0xBEEF)],
+                    "type": "TolkAddress",
+                }),
+            ),
             // handle_internal(amount=0).
-            ("amount".into(), 0),
-            ("doubled".into(), 0),
-            ("ack".into(), 1),
+            ("amount".into(), int(0)),
+            ("doubled".into(), int(0)),
+            ("ack".into(), int(1)),
             // Bridge binding inside onInternalMessage.
-            ("processed".into(), 1),
-            // onExternalMessage(seq=0) (regular call this time).
-            ("seq".into(), 0),
+            ("processed".into(), int(1)),
+            // onExternalMessage(seq=0).
+            ("seq".into(), int(0)),
             // handle_external(seq=0).
-            ("seq".into(), 0),
-            ("bumped".into(), 10),
+            ("seq".into(), int(0)),
+            ("bumped".into(), int(10)),
             // Bridge binding inside onExternalMessage.
-            ("processed".into(), 10),
+            ("processed".into(), int(10)),
         ],
     );
 
-    // Return values:
-    //   handle_internal -> 1
-    //   handle_external -> 10
-    //   onExternalMessage -> 10
-    // onInternalMessage's return is absorbed into <toplevel> (no
-    // call_exit because the merge skips it).
-    let returns: Vec<i64> = program_call_exits(&doc)
+    // Return values, in exit order.
+    let returns: Vec<(String, serde_json::Value)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
+            let name = e["function"].as_str().expect("function").to_string();
+            (name, named_types(&doc, &e["return_value"]))
         })
         .collect();
-    assert_eq!(returns, vec![1, 10, 10]);
+    assert_eq!(
+        returns,
+        vec![
+            (
+                "owner".into(),
+                serde_json::json!({
+                    "kind": "Struct",
+                    "field_values": [int(0), int(0xBEEF)],
+                    "type": "TolkAddress",
+                }),
+            ),
+            ("handle_internal".into(), int(1)),
+            ("onInternalMessage".into(), int(1)),
+            ("handle_external".into(), int(10)),
+            ("onExternalMessage".into(), int(10)),
+        ],
+    );
 }
 
 // --- throw_unless_throw_if_test.tolk ---------------------------------------
@@ -3848,9 +3883,12 @@ fn test_string_literals_test_via_ct_print_full() {
 ///     `loadAddress` can read a meaningful sender hash);
 ///   * `var sender: address = sender_slice.loadAddress();` lifts to
 ///     a structured `ValueRecord::Struct` carrying two integer fields
-///     (workchain + hash).  This is the M10 deliverable: `address`
-///     surfaces as `Struct{wc, hash}`, NOT as the bare Int the
-///     pre-this-fixture recorder produced.
+///     (workchain + hash): `address` surfaces as `Struct{wc, hash}`,
+///     NOT as a bare Int.
+///
+/// `onInternalMessage` opens its own frame under `<toplevel>` with the
+/// four synthesised message arguments and delegates to
+/// `handle_message`.
 #[test]
 fn test_address_coins_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -3871,10 +3909,7 @@ fn test_address_coins_test_via_ct_print_full() {
     // Function-table population order: `<toplevel>` is the call tree's
     // root, registered by the writer's `start` (see the "`<toplevel>`
     // root frame" note above).  `onInternalMessage` is the entry-point
-    // hook (merged into <toplevel> so it doesn't appear as a regular
-    // call) and `handle_message` is its single delegate.
-    // `onInternalMessage` registers first among the program's own
-    // functions by virtue of being the entry-point.
+    // hook, called first, and `handle_message` is its single delegate.
     assert_eq!(
         functions,
         vec!["<toplevel>", "onInternalMessage", "handle_message"]
@@ -3882,17 +3917,15 @@ fn test_address_coins_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     // Step inventory:
-    //   1 outer pre-line
-    //   1 onInternalMessage(merged)/handle_message param-intro
-    //   3 handle_message body (sender_slice, sender, combined)
-    //   1 onInternalMessage body (processed)
-    //   1 onInternalMessage return-line
+    //   1 `<toplevel>` start step
+    //   1 onInternalMessage first body line (the handle_message call)
+    //   4 handle_message body (sender_slice, sender, combined, return)
+    //   1 onInternalMessage return-line (processed)
     //   = 7
     assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    // Two calls: the `<toplevel>` root frame and `handle_message`
-    // (onInternalMessage merges into <toplevel> via the entry-point arm
-    // and does not register a call).
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    // Three calls: the `<toplevel>` root frame, onInternalMessage and
+    // handle_message.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -3900,17 +3933,25 @@ fn test_address_coins_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 7 steps + 2 call_entry + 2 call_exit = 11 events.
-    assert_eq!(events.len(), 11, "events.len()");
+    // 7 steps + 3 call_entry + 3 call_exit = 13 events.
+    assert_eq!(events.len(), 13, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
         observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "handle_message".to_string()],
+        vec![
+            "<toplevel>".to_string(),
+            "onInternalMessage".to_string(),
+            "handle_message".to_string()
+        ],
     );
     assert_eq!(
         observed_exit_sequence(&doc),
-        vec!["handle_message".to_string(), "<toplevel>".to_string()],
+        vec![
+            "handle_message".to_string(),
+            "onInternalMessage".to_string(),
+            "<toplevel>".to_string()
+        ],
     );
 
     // ----- call_entry args -----------------------------------------------
@@ -3919,10 +3960,19 @@ fn test_address_coins_test_via_ct_print_full() {
     // their existing Raw envelopes.  Both `coin` formals share the
     // same `type_id` (the lazily-registered "coin" slot) — distinct
     // from the generic `int` slot used by ordinary integer locals.
+    // The hook's synthesised actuals reach handle_message unchanged.
+    let hook_entry = events
+        .iter()
+        .find(|e| e["kind"] == "call_entry" && e["function"] == "onInternalMessage")
+        .expect("onInternalMessage call_entry");
     let call_entry = events
         .iter()
         .find(|e| e["kind"] == "call_entry" && e["function"] == "handle_message")
         .expect("handle_message call_entry");
+    assert_eq!(
+        hook_entry["args"], call_entry["args"],
+        "onInternalMessage passes its message arguments through"
+    );
     let args = call_entry["args"].as_array().expect("args array");
     assert_eq!(args.len(), 4, "handle_message has 4 formals");
 
@@ -3997,6 +4047,11 @@ fn test_address_coins_test_via_ct_print_full() {
     assert_eq!(
         var_kinds,
         vec![
+            // onInternalMessage's first step lists its 4 formals.
+            ("myBalance".into(), "Int".into()),
+            ("msgValue".into(), "Int".into()),
+            ("msgFull".into(), "Raw".into()),
+            ("msgBody".into(), "Raw".into()),
             // handle_message param-intro step lists all 4 formals.
             ("myBalance".into(), "Int".into()),
             ("msgValue".into(), "Int".into()),
@@ -4057,15 +4112,29 @@ fn test_address_coins_test_via_ct_print_full() {
     );
 
     // ----- Return value pin ----------------------------------------------
-    let exit = events
+    let returns: Vec<(String, String, Option<i64>)> = program_call_exits(&doc)
         .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "handle_message")
-        .expect("handle_message call_exit");
-    assert_eq!(exit["return_value"]["kind"].as_str(), Some("Int"));
+        .map(|e| {
+            let rv = &e["return_value"];
+            (
+                e["function"].as_str().expect("function").to_string(),
+                rv["kind"].as_str().expect("kind").to_string(),
+                rv["i"].as_i64(),
+            )
+        })
+        .collect();
     assert_eq!(
-        exit["return_value"]["i"].as_i64(),
-        Some(2_000_000_000),
-        "handle_message returns combined"
+        returns,
+        vec![
+            // handle_message returns combined ...
+            ("handle_message".into(), "Int".into(), Some(2_000_000_000)),
+            // ... and onInternalMessage returns what it processed.
+            (
+                "onInternalMessage".into(),
+                "Int".into(),
+                Some(2_000_000_000)
+            ),
+        ],
     );
 }
 
@@ -4258,16 +4327,13 @@ fn test_tvm_primitives_test_via_ct_print_full() {
 ///     so the body's `op = msgBody.loadInt(32)` dispatch routes
 ///     through a different branch on each call (`handle_deposit`,
 ///     `handle_withdraw`, `handle_query`);
-///   * emits one trace segment per message — the first message
-///     merges into <toplevel> (same constraint as the single-shot
-///     entry-point arm), so its `onInternalMessage` body steps
-///     surface at depth 0; the second and third messages run as
-///     regular non-entry-point calls and open their own
-///     `onInternalMessage` call_entry / call_exit pairs.
+///   * emits one trace segment per message: every message, the first
+///     included, opens its own `onInternalMessage` call_entry /
+///     call_exit pair directly under `<toplevel>`.
 ///
 /// The strict pin checks:
-///   * exactly 5 calls (one per branch helper, plus two repeat
-///     `onInternalMessage` entries),
+///   * exactly 7 calls (the `<toplevel>` root, one `onInternalMessage`
+///     frame per message, and one branch helper per message),
 ///   * the per-message `op` binding cycles through `[1, 2, 3]`,
 ///   * each branch helper fires exactly once with the matching
 ///     op_code as its actual,
@@ -4307,10 +4373,9 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    // Six calls: the `<toplevel>` root frame + 3 branch helpers + 2
-    // repeat `onInternalMessage` entries (msg 1 merges into <toplevel>
-    // so only msgs 2 and 3 open a regular call_entry).
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    // Seven calls: the `<toplevel>` root frame + 3 `onInternalMessage`
+    // frames (one per message) + 3 branch helpers.
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -4320,14 +4385,14 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
     assert_step_indices_monotonic(&doc);
 
     // ----- call sequence pin --------------------------------------------
-    // The `<toplevel>` root frame opens first.  The first message
-    // merges into it (no onInternalMessage call_entry) → branch helper
-    // enters at depth 0.  Second and third messages each open an
-    // onInternalMessage call_entry → branch helper enters as a child.
+    // The `<toplevel>` root frame opens first.  Each message opens an
+    // onInternalMessage call_entry → its branch helper enters as a
+    // child.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             "<toplevel>".to_string(),
+            "onInternalMessage".to_string(),
             "handle_deposit".to_string(),
             "onInternalMessage".to_string(),
             "handle_withdraw".to_string(),
@@ -4339,6 +4404,7 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
         observed_exit_sequence(&doc),
         vec![
             "handle_deposit".to_string(),
+            "onInternalMessage".to_string(),
             "handle_withdraw".to_string(),
             "onInternalMessage".to_string(),
             "handle_query".to_string(),
@@ -4403,8 +4469,8 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
 
     // ----- per-call_exit return-value cycle -----------------------------
     // Returns appear in source/exit order.  The branch helpers each
-    // fire once (101 / 202 / 303); the two repeat `onInternalMessage`
-    // exits return the same value as their inner branch.
+    // fire once (101 / 202 / 303); each `onInternalMessage` exit
+    // returns the same value as its inner branch.
     let returns: Vec<(String, i64)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
@@ -4419,6 +4485,7 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
         returns,
         vec![
             ("handle_deposit".into(), 101),
+            ("onInternalMessage".into(), 101),
             ("handle_withdraw".into(), 202),
             ("onInternalMessage".into(), 202),
             ("handle_query".into(), 303),
@@ -4992,6 +5059,263 @@ fn test_throw_unless_throw_if_test_guard_io_events() {
     assert!(
         io.iter().all(|e| e["metadata"] != "TolkThrow"),
         "a guard event carries the static-sweep tag: {io:?}"
+    );
+}
+
+/// The dispatched entry hooks are the program's root frames: the trace's
+/// call tree is rooted at the writer's `<toplevel>` frame (call key 0,
+/// depth 0), and each hook opens its own frame directly under it, in
+/// dispatch order (internal before external), with no synthetic
+/// `main()` wrapper and no hook body absorbed into the root.  Helpers,
+/// including the `@method_id(110)` get-method `owner()`, are nested
+/// under the hook that calls them.
+///
+/// The method ID itself (110) is not asserted: the trace format has no
+/// field that carries a function's method ID.
+#[test]
+fn test_contract_entrypoints_test_dispatch_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_contract_entrypoints_test_dispatch_recorded",
+        "contract_entrypoints_test.tolk",
+    ) else {
+        return;
+    };
+
+    let functions = doc["functions"].as_array().expect("functions array");
+    assert!(
+        functions.iter().all(|f| f != "main"),
+        "no synthetic main() frame: {functions:?}"
+    );
+
+    let entries = events_of_kind(&doc, "call_entry");
+    let root = entries[0];
+    assert_eq!(root["function"], "<toplevel>", "{root}");
+    assert_eq!(root["call_key"], 0, "{root}");
+    assert_eq!(root["depth"], 0, "{root}");
+    assert_eq!(root["parent_call_key"], -1, "{root}");
+    // The root runs no program line itself: its only step is the
+    // writer's start step, ahead of the first hook.
+    let root_steps = frame_steps(&doc, root);
+    assert_eq!(root_steps.len(), 1, "root steps: {root_steps:?}");
+    assert_eq!(root_steps[0]["step_index"], 0, "{:?}", root_steps[0]);
+
+    // The whole call tree, as (function, depth, parent function).
+    let function_of = |key: &serde_json::Value| -> String {
+        entries
+            .iter()
+            .find(|e| &e["call_key"] == key)
+            .map(|e| e["function"].as_str().expect("function").to_string())
+            .unwrap_or_else(|| format!("<no call {key}>"))
+    };
+    let tree: Vec<(String, i64, String)> = entries[1..]
+        .iter()
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                e["depth"].as_i64().expect("depth"),
+                function_of(&e["parent_call_key"]),
+            )
+        })
+        .collect();
+    let node = |f: &str, depth: i64, parent: &str| (f.to_string(), depth, parent.to_string());
+    assert_eq!(
+        tree,
+        vec![
+            node("onInternalMessage", 1, "<toplevel>"),
+            node("owner", 2, "onInternalMessage"),
+            node("handle_internal", 2, "onInternalMessage"),
+            node("onExternalMessage", 1, "<toplevel>"),
+            node("handle_external", 2, "onExternalMessage"),
+        ]
+    );
+    let hooks: Vec<&serde_json::Value> = entries
+        .iter()
+        .copied()
+        .filter(|e| e["parent_call_key"] == root["call_key"])
+        .collect();
+    let hook_keys: Vec<&serde_json::Value> = hooks.iter().map(|e| &e["call_key"]).collect();
+    let root_children: Vec<&serde_json::Value> = root["children"]
+        .as_array()
+        .expect("children")
+        .iter()
+        .collect();
+    assert_eq!(
+        root_children, hook_keys,
+        "the root's children are the hooks"
+    );
+
+    // Each hook frame carries its synthesised message argument, steps
+    // through its own body lines, and returns its own result.
+    for (hook, (arg, lines, result)) in hooks
+        .iter()
+        .zip([("amount", vec![39, 40, 41], 1), ("seq", vec![45, 46], 10)])
+    {
+        let name = hook["function"].as_str().expect("function");
+        let args = hook["args"].as_array().expect("args");
+        assert_eq!(args.len(), 1, "{name} args: {args:?}");
+        assert_eq!(args[0]["varname"], arg, "{name}");
+        assert_eq!(args[0]["value"]["kind"], "Int", "{name}");
+        assert_eq!(args[0]["value"]["i"], 0, "{name}");
+        assert_eq!(step_lines(&frame_steps(&doc, hook)), lines, "{name} lines");
+        let exit = call_exit_of(&doc, hook);
+        assert_eq!(exit["return_value"]["i"], result, "{name}: {exit}");
+    }
+
+    // The get-method runs as a named frame and returns an address.
+    let owner = call_entries_of(&doc, "owner");
+    assert_eq!(owner.len(), 1, "owner() runs once");
+    let owner_ret = &call_exit_of(&doc, owner[0])["return_value"];
+    assert_eq!(type_name_of(&doc, owner_ret), "TolkAddress", "{owner_ret}");
+    assert_eq!(struct_ints(owner_ret), vec![0, 0xBEEF], "{owner_ret}");
+}
+
+/// `// @recorder:messages 0x01 0x02 0x03`: each op_code is one trace
+/// segment — one `onInternalMessage` frame directly under `<toplevel>`
+/// whose `msgBody` argument carries the op_code, whose `op` local reads
+/// it back, and whose body takes only that op's branch (deposit for
+/// 0x01, withdraw for 0x02, query for 0x03) and returns its result.
+#[test]
+fn test_multi_message_dispatch_test_per_op_segments() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_multi_message_dispatch_test_per_op_segments",
+        "multi_message_dispatch_test.tolk",
+    ) else {
+        return;
+    };
+
+    // Arm-body lines of the dispatch: `processed = handle_<x>(op);`.
+    let arm_lines = [46, 48, 50];
+    // (op_code, arm line taken, helper called, result)
+    let expected = [
+        (1, 46, "handle_deposit", 101),
+        (2, 48, "handle_withdraw", 202),
+        (3, 50, "handle_query", 303),
+    ];
+    let segments = call_entries_of(&doc, "onInternalMessage");
+    assert_eq!(segments.len(), expected.len(), "one segment per op_code");
+
+    for (segment, (op, arm, helper, result)) in segments.iter().zip(expected) {
+        assert_eq!(segment["depth"], 1, "op {op}: {segment}");
+        assert_eq!(segment["parent_call_key"], 0, "op {op}: {segment}");
+
+        let body = segment["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .find(|a| a["varname"] == "msgBody")
+            .unwrap_or_else(|| panic!("op {op}: no msgBody argument in {segment}"));
+        assert_eq!(
+            body["value"]["r"],
+            format!("Slice([{op}]) @0/r0"),
+            "op {op}: msgBody"
+        );
+
+        let steps = frame_steps(&doc, segment);
+        let ops: Vec<i64> = steps
+            .iter()
+            .filter_map(|s| step_var(s, "op"))
+            .map(|v| v["i"].as_i64().expect("op Int.i"))
+            .collect();
+        assert_eq!(ops, vec![op], "op {op}: the `op` local");
+
+        let taken: Vec<i64> = step_lines(&steps)
+            .into_iter()
+            .filter(|l| arm_lines.contains(l))
+            .collect();
+        assert_eq!(taken, vec![arm], "op {op}: arm lines stepped");
+
+        let children: Vec<&serde_json::Value> = events_of_kind(&doc, "call_entry")
+            .into_iter()
+            .filter(|e| e["parent_call_key"] == segment["call_key"])
+            .collect();
+        assert_eq!(children.len(), 1, "op {op}: children {children:?}");
+        assert_eq!(children[0]["function"], helper, "op {op}");
+        assert_eq!(
+            call_exit_of(&doc, children[0])["return_value"]["i"],
+            result,
+            "op {op}: {helper} result"
+        );
+        assert_eq!(
+            call_exit_of(&doc, segment)["return_value"]["i"],
+            result,
+            "op {op}: segment result"
+        );
+    }
+}
+
+/// The recording is not limited to the first message, and the first
+/// message is recorded like every later one: there is one
+/// `onInternalMessage` frame per op_code the fixture's
+/// `@recorder:messages` directive lists, every frame has the same
+/// shape (depth, parent, argument names and kinds), and no step of the
+/// `<toplevel>` root lies on a handler line, so no message's body is
+/// absorbed into the root.
+#[test]
+fn test_multi_message_dispatch_first_message_only_pin() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_multi_message_dispatch_first_message_only_pin",
+        "multi_message_dispatch_test.tolk",
+    ) else {
+        return;
+    };
+
+    // The op_codes, read from the fixture's own directive.
+    let source =
+        std::fs::read_to_string(test_programs_dir().join("multi_message_dispatch_test.tolk"))
+            .expect("read fixture");
+    let directive = source
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("// @recorder:messages"))
+        .expect("fixture declares @recorder:messages");
+    let op_codes: Vec<i64> = directive
+        .split_whitespace()
+        .map(|t| i64::from_str_radix(t.trim_start_matches("0x"), 16).expect("hex op_code"))
+        .collect();
+    assert_eq!(op_codes, vec![1, 2, 3], "directive op_codes");
+
+    let segments = call_entries_of(&doc, "onInternalMessage");
+    assert_eq!(segments.len(), op_codes.len(), "one frame per message");
+
+    let shape = |e: &serde_json::Value| {
+        let args: Vec<(String, String)> = e["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().expect("varname").to_string(),
+                    type_name_of(&doc, &a["value"]),
+                )
+            })
+            .collect();
+        (e["depth"].clone(), e["parent_call_key"].clone(), args)
+    };
+    let first = shape(segments[0]);
+    assert_eq!(first.0, 1, "first message depth");
+    assert_eq!(first.1, 0, "first message parent");
+    for (i, later) in segments.iter().enumerate().skip(1) {
+        assert_eq!(
+            shape(later),
+            first,
+            "message {} differs from the first",
+            i + 1
+        );
+    }
+
+    // Handler lines: every line some onInternalMessage frame steps on.
+    let handler_lines: Vec<i64> = segments
+        .iter()
+        .flat_map(|s| step_lines(&frame_steps(&doc, s)))
+        .collect();
+    let root = &events_of_kind(&doc, "call_entry")[0];
+    assert_eq!(root["function"], "<toplevel>");
+    let absorbed: Vec<i64> = step_lines(&frame_steps(&doc, root))
+        .into_iter()
+        .filter(|l| handler_lines.contains(l))
+        .collect();
+    assert!(
+        absorbed.is_empty(),
+        "the <toplevel> root steps on handler lines {absorbed:?}"
     );
 }
 

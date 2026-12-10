@@ -18,8 +18,8 @@
 // `msgBody: slice` payload so the body's `msgBody.loadInt(32)`
 // dispatch routes through a different branch on each call.
 //
-// The trace shape is one `call_entry` / `call_exit` pair per message
-// (after the merged-into-toplevel first message), and per-branch
+// The trace shape is one `call_entry` / `call_exit` pair per message,
+// each directly under the `<toplevel>` root, and per-branch
 // step events that pin which arm fired.  See
 // `test_multi_message_dispatch_test_via_ct_print_full` for the
 // strict assertions.

@@ -6,19 +6,18 @@
 // the TVM dispatches incoming messages directly to whichever of these
 // hooks matches the message kind.
 //
-// Pre-M10, the recorder hard-failed if `main()` wasn't present
-// (`evaluate_program` short-circuited with `eyre!("no main function")`).
-// Spec-compliant recording recognises both hooks as entry points: the
-// first declared hook merges into <toplevel> at depth 0 (same
-// rationale as the legacy `main()` arm), and any subsequent hook runs
-// as a normal nested call so its body opens a fresh call_entry /
-// call_exit pair.
+// The recorder recognises both hooks as entry points and runs them in
+// canonical order (internal before external).  Each dispatched hook is
+// the transaction's real entry function, so it opens its own frame
+// directly under the trace's `<toplevel>` root — no synthetic `main()`
+// wrapper, and no hook body absorbed into the root.
 //
-// The recorder feeds synthetic `int(0)` actuals for every formal so
-// the body executes and surfaces step + var events.  Bigger fixtures
-// with richer entry-point signatures (Cells / Slices / message
-// payloads) will extend this stub once the recorder learns to
-// synthesise representative payloads.
+// `owner()` is a get-method: TON clients run it off-chain by its
+// method ID (110).  The internal handler also calls it as an ordinary
+// function, so it runs here as a nested frame under the handler.
+//
+// The recorder synthesises an actual for every formal from its
+// declared type (`int` formals get 0).
 
 fun handle_internal(amount: int): int {
     var doubled: int = amount + amount;
@@ -31,7 +30,13 @@ fun handle_external(seq: int): int {
     return bumped;
 }
 
+@method_id(110)
+fun owner(): address {
+    return myAddress();
+}
+
 fun onInternalMessage(amount: int): int {
+    val boss: address = owner();
     var processed: int = handle_internal(amount);
     return processed;
 }

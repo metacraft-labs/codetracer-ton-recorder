@@ -588,12 +588,9 @@ impl TolkTracer {
 
         // No main() declared: fall back to TON's actual entry points.
         // Tolk contracts may declare either or both of these hooks;
-        // we drive each one in canonical order with synthetic int
-        // arguments (0 for every formal) so the body executes and
-        // surfaces step + var events.  Bigger fixtures with rich
-        // entry-point signatures can extend this stub once the
-        // recorder learns to synthesise representative message
-        // payloads.
+        // we drive each one in canonical order with synthesised
+        // arguments (see `synthesize_entry_arg`) so the body executes
+        // and surfaces step + var events.
         let entry_names = ["onInternalMessage", "onExternalMessage"];
         let present: Vec<&str> = entry_names
             .iter()
@@ -609,75 +606,52 @@ impl TolkTracer {
             ));
         }
 
-        for (idx, name) in present.iter().enumerate() {
+        for name in present.iter() {
             let entry_fn = func_map.get(*name).expect("present-filter");
-            // Honour the declared parameter type when synthesising
-            // each actual: `coin` / `address` / `cell` / `slice` lift
-            // to representative TVM-context values so the body's
-            // `loadAddress()` / `loadInt()` / `myBalance + msgValue`
-            // arithmetic can compute meaningful results.  See
-            // `synthesize_entry_arg` for the per-type schedule (and
-            // the per-message override used by the multi-message
-            // dispatcher below).
-            let synthetic_args: Vec<Value> = entry_fn
-                .params
-                .iter()
-                .map(|(_, ty)| synthesize_entry_arg(ty, None))
-                .collect();
-            // First entry merges into <toplevel> to keep its body at
-            // depth 0 (same constraint as `main()`); any subsequent
-            // entry runs as a non-entry-point call so its body opens
-            // a fresh call_entry / call_exit pair.
-            let is_first = idx == 0;
-
+            // A TON entry hook is the transaction's real entry function,
+            // so each invocation opens its own frame directly under the
+            // writer's `<toplevel>` root: a call_entry carrying the
+            // synthesised message arguments and a call_exit carrying the
+            // hook's return value.  Unlike the legacy synthetic
+            // `main()`, whose body is absorbed into `<toplevel>`, no hook
+            // invocation is merged into the root, so the first message
+            // has the same frame shape as every later one.
+            //
             // Multi-message dispatcher: opt-in via a source-level
             // `// @recorder:messages 1 2 3` directive.  When present
             // (and only on the `onInternalMessage` arm), the recorder
             // re-invokes the handler once per op_code, threading each
             // op_code into the synthesised `msgBody: slice` payload
             // so the body's `msgBody.loadInt(32)` dispatch routes
-            // through a different branch on each call.  Each repeat
-            // runs as a non-entry-point call so its body opens a
-            // fresh call_entry / call_exit pair, producing one trace
-            // segment per op_code.  Without the directive (the
-            // common case) the handler runs once with the default
-            // synthetic args, exactly as before.
-            if *name == "onInternalMessage" {
-                if let Some(op_codes) = parse_multi_message_directive(self.source_text.as_deref()) {
-                    if !op_codes.is_empty() {
-                        for (msg_idx, op) in op_codes.iter().enumerate() {
-                            let args: Vec<Value> = entry_fn
-                                .params
-                                .iter()
-                                .map(|(_, ty)| synthesize_entry_arg(ty, Some(*op)))
-                                .collect();
-                            // First message merges into <toplevel>
-                            // (same constraint as the single-shot
-                            // path); subsequent messages run as
-                            // regular non-entry calls.
-                            let merge_into_toplevel = is_first && msg_idx == 0;
-                            self.evaluate_function(
-                                source_path,
-                                entry_fn,
-                                &func_map,
-                                &mut env,
-                                merge_into_toplevel,
-                                &args,
-                            )?;
-                        }
-                        continue;
-                    }
+            // through a different branch on each call: one frame, and
+            // so one trace segment, per op_code.  Without the directive
+            // (the common case) the handler runs once with the default
+            // synthetic args.
+            let op_codes: Vec<Option<i64>> = match (
+                *name,
+                parse_multi_message_directive(self.source_text.as_deref()),
+            ) {
+                ("onInternalMessage", Some(codes)) if !codes.is_empty() => {
+                    codes.into_iter().map(Some).collect()
                 }
+                _ => vec![None],
+            };
+            for op in op_codes {
+                // Honour the declared parameter type when synthesising
+                // each actual: `coin` / `address` / `cell` / `slice`
+                // lift to representative TVM-context values so the
+                // body's `loadAddress()` / `loadInt()` /
+                // `myBalance + msgValue` arithmetic can compute
+                // meaningful results.  See `synthesize_entry_arg` for
+                // the per-type schedule and the per-message op_code
+                // override.
+                let args: Vec<Value> = entry_fn
+                    .params
+                    .iter()
+                    .map(|(_, ty)| synthesize_entry_arg(ty, op))
+                    .collect();
+                self.evaluate_function(source_path, entry_fn, &func_map, &mut env, false, &args)?;
             }
-
-            self.evaluate_function(
-                source_path,
-                entry_fn,
-                &func_map,
-                &mut env,
-                is_first,
-                &synthetic_args,
-            )?;
         }
 
         Ok(())
@@ -893,7 +867,8 @@ impl TolkTracer {
     ///
     /// When `is_entry_point` is true, the Call/Return events for this function
     /// are suppressed — its body is evaluated directly at the caller's depth
-    /// (merged into `<toplevel>`).
+    /// (merged into `<toplevel>`).  Only the legacy synthetic `main()` is
+    /// run this way; TON entry hooks open their own frame.
     ///
     /// `args` carries the resolved `Value`s for the function's formal
     /// parameters (in source order).  They are bound into the callee's
@@ -928,7 +903,7 @@ impl TolkTracer {
             Line(func.line as i64),
         );
         // Only emit Call event for non-entry-point functions. The entry point
-        // is merged into <toplevel> to keep its body at depth 0.
+        // (`main()`) is merged into <toplevel> to keep its body at depth 0.
         if !is_entry_point {
             // Stage canonical Call args via writer.arg(name, value).
             //
