@@ -12,15 +12,22 @@
 // per variant, distinguished at the recorder level.  Each struct's
 // type name (`Pending`, `Active`, `Failed`) becomes the variant
 // discriminator and the struct's field tuple becomes the variant
-// contents.  See `tracer.rs::variant_struct_names` for the
-// allow-list of recognised constructors.
+// contents.  `Active` carries an `int`, `Failed` a `slice`.
+//
+// The nullable shorthand `int?` (`int | null`) is the other union
+// Tolk code meets everywhere: `bonus_for` returns either an `int` or
+// `null`.  Both cases surface as `ValueRecord::Variant` of type
+// `int?`, the discriminator naming the case (`int` / `null`).
+//
+// `Box<T>` is a generic struct, not a union: it surfaces as a
+// `ValueRecord::Struct`.
 //
 // Spec-compliant recording surfaces:
-//   * three `ValueRecord::Variant` bindings (one per branch),
+//   * three `ValueRecord::Variant` bindings (one per constructor),
 //   * each carrying a `Struct` contents with the per-constructor
 //     fields,
-//   * the `dispatch` helper's branch arms (chained if/else if/else
-//     on the discriminator) reach the right `result` integer.
+//   * `int?` values as `Variant`s of type `int?`,
+//   * the `Box<int>` value as a `Struct`.
 
 type Status = Pending | Active | Failed;
 
@@ -33,7 +40,11 @@ struct Active {
 }
 
 struct Failed {
-    reason: int;
+    reason: slice;
+}
+
+struct Box<T> {
+    value: T;
 }
 
 fun dispatch_pending(): int {
@@ -49,16 +60,31 @@ fun dispatch_active(): int {
 }
 
 fun dispatch_failed(): int {
-    var s: Failed = Failed { reason: 13 };
-    var result: int = 0 - s.reason;
+    var s: Failed = Failed { reason: "no funds" };
+    var result: int = 0 - 1;
     return result;
+}
+
+fun bonus_for(level: int): int? {
+    if (level > 2) {
+        return level * 10;
+    }
+    return null;
+}
+
+fun dispatch_optional(): int {
+    var hit: int? = bonus_for(3);
+    var miss: int? = bonus_for(1);
+    var boxed: Box<int> = Box<int> { value: 30 };
+    return boxed.value;
 }
 
 fun compute(): int {
     var p: int = dispatch_pending();
     var a: int = dispatch_active();
     var f: int = dispatch_failed();
-    var total: int = p + a + f;
+    var o: int = dispatch_optional();
+    var total: int = p + a + f + o;
     return total;
 }
 

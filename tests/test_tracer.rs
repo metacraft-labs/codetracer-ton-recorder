@@ -2727,12 +2727,15 @@ fn test_method_receivers_test_via_ct_print_full() {
 /// variant-constructor handling.  A `type Status = Pending | Active
 /// | Failed;` union declaration registers each name as a variant
 /// constructor; subsequent `Pending { ... }` / `Active { n: 7 }` /
-/// `Failed { reason: 13 }` literals lift to `ValueRecord::Variant`
-/// (with the constructor name as the discriminator and the field
-/// tuple as the contents) instead of a plain `ValueRecord::Struct`.
-/// Each branch helper computes a deterministic int (0, 7, -13) so
-/// the per-variant `result` int and the aggregated `total = -6`
-/// pin both halves of the wire shape strictly.
+/// `Failed { reason: "no funds" }` literals lift to
+/// `ValueRecord::Variant` (with the constructor name as the
+/// discriminator and the field tuple as the contents) instead of a
+/// plain `ValueRecord::Struct`.  `bonus_for` returns `int?` values —
+/// `30`, then `null` — which surface as Variants of type `int?`, and
+/// the generic struct `Box<int>` stays a Struct.  Each branch helper
+/// computes a deterministic int (0, 7, -1, 30) so the per-branch
+/// results and the aggregated `total = 36` pin both halves of the wire
+/// shape strictly.
 #[test]
 fn test_variant_constructors_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -2761,13 +2764,15 @@ fn test_variant_constructors_test_via_ct_print_full() {
             "dispatch_pending",
             "dispatch_active",
             "dispatch_failed",
+            "dispatch_optional",
+            "bonus_for",
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(16), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(25), "steps; counts={counts}");
+    // 7 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(8), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2775,8 +2780,8 @@ fn test_variant_constructors_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 16 steps + 5 call_entry + 5 call_exit = 26 events.
-    assert_eq!(events.len(), 26, "events.len()");
+    // 25 steps + 8 call_entry + 8 call_exit = 41 events.
+    assert_eq!(events.len(), 41, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2787,6 +2792,9 @@ fn test_variant_constructors_test_via_ct_print_full() {
             "dispatch_pending".to_string(),
             "dispatch_active".to_string(),
             "dispatch_failed".to_string(),
+            "dispatch_optional".to_string(),
+            "bonus_for".to_string(),
+            "bonus_for".to_string(),
         ],
     );
     assert_eq!(
@@ -2795,6 +2803,9 @@ fn test_variant_constructors_test_via_ct_print_full() {
             "dispatch_pending".to_string(),
             "dispatch_active".to_string(),
             "dispatch_failed".to_string(),
+            "bonus_for".to_string(),
+            "bonus_for".to_string(),
+            "dispatch_optional".to_string(),
             "compute".to_string(),
             "<toplevel>".to_string(),
         ],
@@ -2834,22 +2845,32 @@ fn test_variant_constructors_test_via_ct_print_full() {
             // dispatch_failed body.
             ("s".into(), "Variant".into()),
             ("result".into(), "Int".into()),
-            // back in compute: f = dispatch_failed(); total = p + a + f.
+            // back in compute: f = dispatch_failed().
             ("f".into(), "Int".into()),
+            // dispatch_optional: bonus_for(3) binds its formal, the
+            // `int?` result lands in `hit`; bonus_for(1) likewise into
+            // `miss`; then the Box<int> struct.
+            ("level".into(), "Int".into()),
+            ("hit".into(), "Variant".into()),
+            ("level".into(), "Int".into()),
+            ("miss".into(), "Variant".into()),
+            ("boxed".into(), "Struct".into()),
+            // back in compute: o = dispatch_optional(); total.
+            ("o".into(), "Int".into()),
             ("total".into(), "Int".into()),
         ],
     );
 
     // ----- Per-variant discriminator + contents -----------------------
-    // Walk the step events and collect every Variant binding in
-    // emission order, then assert on the discriminator + first-field
-    // payload.
-    let variant_payloads: Vec<(String, i64)> = events
+    // Every `Status` binding (the `s` locals) in emission order: the
+    // discriminator and the constructor's single field.
+    let variant_payloads: Vec<(String, serde_json::Value)> = events
         .iter()
         .filter(|e| e["kind"] == "step")
         .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["value"]["kind"] == "Variant")
+        .filter(|v| v["varname"] == "s")
         .map(|v| {
+            assert_eq!(v["value"]["kind"], "Variant", "{v}");
             let disc = v["value"]["discriminator"]
                 .as_str()
                 .expect("discriminator")
@@ -2864,40 +2885,72 @@ fn test_variant_constructors_test_via_ct_print_full() {
                 1,
                 "{disc} variant must carry exactly one field"
             );
-            assert_eq!(fields[0]["kind"].as_str(), Some("Int"));
-            (disc, fields[0]["i"].as_i64().expect("Int.i"))
+            (disc, named_types(&doc, &fields[0]))
         })
         .collect();
     assert_eq!(
         variant_payloads,
         vec![
-            ("Pending".into(), 0),
-            ("Active".into(), 7),
-            ("Failed".into(), 13),
+            (
+                "Pending".into(),
+                serde_json::json!({"kind": "Int", "i": 0, "type": "int"})
+            ),
+            (
+                "Active".into(),
+                serde_json::json!({"kind": "Int", "i": 7, "type": "int"})
+            ),
+            (
+                "Failed".into(),
+                serde_json::json!({
+                    "kind": "Raw",
+                    "r": "Slice<text> \"no funds\"",
+                    "type": "TolkSliceText",
+                })
+            ),
         ],
     );
 
     // ----- Return values ----------------------------------------------
     // dispatch_pending -> 0 (placeholder field); dispatch_active -> 7
-    // (n field); dispatch_failed -> -13 (0 - reason); compute -> -6.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
+    // (n field); dispatch_failed -> -1; bonus_for -> 30 then null (as
+    // `int?` Variants); dispatch_optional -> 30 (boxed.value);
+    // compute -> 0 + 7 - 1 + 30 = 36.
+    let returns: Vec<(String, serde_json::Value)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
             (
                 e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
+                named_types(&doc, &e["return_value"]),
             )
         })
         .collect();
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
     assert_eq!(
         returns,
         vec![
-            ("dispatch_pending".into(), 0),
-            ("dispatch_active".into(), 7),
-            ("dispatch_failed".into(), -13),
-            ("compute".into(), -6),
+            ("dispatch_pending".into(), int(0)),
+            ("dispatch_active".into(), int(7)),
+            ("dispatch_failed".into(), int(-1)),
+            (
+                "bonus_for".into(),
+                serde_json::json!({
+                    "kind": "Variant",
+                    "discriminator": "int",
+                    "contents": int(30),
+                    "type": "int?",
+                })
+            ),
+            (
+                "bonus_for".into(),
+                serde_json::json!({
+                    "kind": "Variant",
+                    "discriminator": "null",
+                    "contents": {"kind": "None", "type": "null"},
+                    "type": "int?",
+                })
+            ),
+            ("dispatch_optional".into(), int(30)),
+            ("compute".into(), int(36)),
         ],
     );
 }
@@ -5478,6 +5531,84 @@ fn test_generics_test_monomorphised_value_kinds() {
         named_types(&doc, &take_box[0]["args"][0]["value"]),
         serde_json::json!({"kind": "Struct", "field_values": [int(7, "int")], "type": "Box"}),
         "Box<int> argument"
+    );
+}
+
+/// Union-typed values surface as `ValueRecord::Variant`, not as a
+/// `Struct` or a string: each `Status` constructor (`Pending`, `Active`
+/// carrying an `int`, `Failed` carrying a `slice`) as a Variant whose
+/// discriminator is the constructor and whose contents is the
+/// constructor's Struct; each `int?` value as a Variant of type `int?`
+/// whose discriminator names its case — `int` with the Int as
+/// contents, or `null` with a `None`.  The generic struct `Box<int>` is
+/// not a union and stays a `Struct`.
+#[test]
+fn test_variant_constructors_test_value_kinds_present() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_variant_constructors_test_value_kinds_present",
+        "variant_constructors_test.tolk",
+    ) else {
+        return;
+    };
+
+    // Every value bound to `name`, in step order.
+    let bound = |name: &str| -> Vec<serde_json::Value> {
+        events_of_kind(&doc, "step")
+            .into_iter()
+            .filter_map(|s| step_var(s, name))
+            .map(|v| named_types(&doc, v))
+            .collect()
+    };
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
+    let status = |ctor: &str, field: serde_json::Value| {
+        serde_json::json!({
+            "kind": "Variant",
+            "discriminator": ctor,
+            "contents": {"kind": "Struct", "field_values": [field], "type": ctor},
+            "type": ctor,
+        })
+    };
+    assert_eq!(
+        bound("s"),
+        vec![
+            status("Pending", int(0)),
+            status("Active", int(7)),
+            status(
+                "Failed",
+                serde_json::json!({
+                    "kind": "Raw",
+                    "r": "Slice<text> \"no funds\"",
+                    "type": "TolkSliceText",
+                })
+            ),
+        ],
+        "Status constructors"
+    );
+
+    let some = serde_json::json!({
+        "kind": "Variant",
+        "discriminator": "int",
+        "contents": int(30),
+        "type": "int?",
+    });
+    let none = serde_json::json!({
+        "kind": "Variant",
+        "discriminator": "null",
+        "contents": {"kind": "None", "type": "null"},
+        "type": "int?",
+    });
+    assert_eq!(bound("hit"), vec![some.clone()], "hit: int? = 30");
+    assert_eq!(bound("miss"), vec![none.clone()], "miss: int? = null");
+    let returns: Vec<serde_json::Value> = call_entries_of(&doc, "bonus_for")
+        .into_iter()
+        .map(|e| named_types(&doc, &call_exit_of(&doc, e)["return_value"]))
+        .collect();
+    assert_eq!(returns, vec![some, none], "bonus_for returns int?");
+
+    assert_eq!(
+        bound("boxed"),
+        vec![serde_json::json!({"kind": "Struct", "field_values": [int(30)], "type": "Box"})],
+        "Box<int> is a struct"
     );
 }
 

@@ -333,6 +333,16 @@ enum Value {
         workchain: i64,
         hash: i64,
     },
+    /// Tolk's `null` literal before it meets a declared type.
+    Null,
+    /// A value of a nullable type `T?` (`int?` = `int | null`): `inner`
+    /// is the declared `T`, and `value` is `None` for `null`.  Surfaces
+    /// as `ValueRecord::Variant` whose discriminator names the case the
+    /// value is in (`"int"` or `"null"`), under the type `T?`.
+    Nullable {
+        inner: String,
+        value: Option<Box<Value>>,
+    },
 }
 
 /// Encoding selector for `Value::SliceLit`.  Tolk's source-level
@@ -358,6 +368,8 @@ impl Value {
             // arithmetic pipeline transparently so `myBalance +
             // msgValue` (both `coin`) computes a meaningful sum.
             Value::Coin(i) => Some(*i),
+            // A non-null `T?` takes part in arithmetic as its `T`.
+            Value::Nullable { value: Some(v), .. } => v.as_i64(),
             _ => None,
         }
     }
@@ -741,6 +753,28 @@ impl TolkTracer {
                     struct_record
                 }
             }
+            // `null` / `T?`: a nullable is a two-case union, so it
+            // surfaces as `ValueRecord::Variant` under the type `T?`
+            // (`TypeKind::Variant`), its discriminator naming the case:
+            // `"int"` with the Int as contents, or `"null"` with a
+            // `None` of type `null` as contents.  A bare `null` that
+            // never met a declared type is just that `None`.
+            Value::Null => {
+                let type_id = self.ensure_type_id_of_kind(TypeKind::None, "null");
+                ValueRecord::None { type_id }
+            }
+            Value::Nullable { inner, value } => {
+                let type_id = self.ensure_type_id_of_kind(TypeKind::Variant, &format!("{inner}?"));
+                let (discriminator, contents) = match value {
+                    Some(v) => (inner.clone(), self.value_to_record(v)),
+                    None => ("null".to_string(), self.value_to_record(&Value::Null)),
+                };
+                ValueRecord::Variant {
+                    discriminator,
+                    contents: Box::new(contents),
+                    type_id,
+                }
+            }
             // TON Builder / Cell / Slice surface as `ValueRecord::Raw`
             // with a human-readable payload summary.  Each of the
             // three names is registered lazily as `TypeKind::Raw` so
@@ -858,6 +892,17 @@ impl TolkTracer {
                 }
             }
         }
+    }
+
+    /// Lazily register a type of `kind` under `name` and return its
+    /// TypeId.
+    fn ensure_type_id_of_kind(&mut self, kind: TypeKind, name: &str) -> TypeId {
+        if let Some(id) = self.type_ids.get(name).copied() {
+            return id;
+        }
+        let id = TraceWriter::ensure_type_id(&mut *self.writer, kind, name);
+        self.type_ids.insert(name.to_string(), id);
+        id
     }
 
     /// Lazily register a `TypeKind::Raw` type for the given Tolk-
@@ -995,12 +1040,18 @@ impl TolkTracer {
 
         self.type_substs.push(type_subst);
         let exit = self.execute_block(source_path, &func.body, func_map, &mut env, &mut sym_stack);
-        self.type_substs.pop();
+        let type_subst = self.type_substs.pop().unwrap_or_default();
         let exit = exit?;
         let return_value = match exit {
             BlockExit::Returned(v) => v,
             _ => None,
         };
+        // A returned value takes the function's declared return type
+        // (`fun bonus_for(...): int?` returns `30` as a non-null `int?`).
+        let return_value = return_value.map(|v| match &func.return_type {
+            Some(rt) => lift_to_declared_type(type_subst.get(rt).unwrap_or(rt), v),
+            None => v,
+        });
 
         // Emit Return event (skip for entry point — its steps live under
         // <toplevel> which is closed separately).
@@ -1174,6 +1225,9 @@ impl TolkTracer {
         // the explicit arm makes the resolution order obvious.
         if let Some(lit) = parse_slice_literal(expr) {
             return Ok(Some(lit));
+        }
+        if expr == "null" {
+            return Ok(Some(Value::Null));
         }
 
         // 0. Method-chain calls (`<lhs>.<method>(<args>)`) and TON
@@ -2903,13 +2957,30 @@ fn parse_receiver_prefix(rest: &str) -> (Option<String>, &str) {
     (Some(type_name), after)
 }
 
-/// Lift a plain `Int` to the Tolk domain type a binding declares:
-/// `coin` → `Value::Coin`, `address` → `Value::Address` (workchain 0,
-/// the int as the hash).  Every other declared type, and every value
-/// that is not a plain `Int`, passes through unchanged.  Applied to
-/// typed `var` bindings and to call actuals against their formal's
-/// declared type.
+/// Lift a value to the Tolk type a binding declares: a plain `Int`
+/// becomes `Value::Coin` for `coin` and `Value::Address` (workchain 0,
+/// the int as the hash) for `address`, and any value becomes a
+/// `Value::Nullable` for a nullable `T?` (`null` as its null case, any
+/// other value lifted to `T` as its non-null case).  Every other
+/// declared type, and every value that is not a plain `Int`, passes
+/// through unchanged.  Applied to typed `var` bindings, to call
+/// actuals against their formal's declared type, and to return values
+/// against the function's declared return type.
 fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
+    if let Some(inner) = type_name.trim().strip_suffix('?') {
+        let inner = inner.trim();
+        return match value {
+            Value::Null => Value::Nullable {
+                inner: inner.to_string(),
+                value: None,
+            },
+            nullable @ Value::Nullable { .. } => nullable,
+            other => Value::Nullable {
+                inner: inner.to_string(),
+                value: Some(Box::new(lift_to_declared_type(inner, other))),
+            },
+        };
+    }
     match (type_name, value) {
         ("address", Value::Int(i)) => Value::Address {
             workchain: 0,
