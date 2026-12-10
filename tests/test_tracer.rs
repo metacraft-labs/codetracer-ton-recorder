@@ -1824,21 +1824,27 @@ fn test_contract_entrypoints_test_via_ct_print_full() {
 
 /// Records `throw_unless_throw_if_test.tolk` and pins the recorder's
 /// distinction between Tolk's runtime-gated guard idiom (`throwIf` /
-/// `throwUnless`) and the unconditional `throw` / static-sweep
-/// `assert` markers exercised by `error_paths_test.tolk`.
+/// `throwUnless`, and the `throw_if` / `throw_unless` spellings) and
+/// the unconditional `throw` / static-sweep `assert` markers exercised
+/// by `error_paths_test.tolk`.
 ///
-/// The fixture drives four scenarios:
+/// The fixture drives eight scenarios:
 ///   * `guard_amount(5)`     — `throwIf(40, 5 == 0)` does NOT trip → returns 1.
 ///   * `guard_amount(0)`     — `throwIf(40, 0 == 0)` trips         → io_event(40), call_exit None.
 ///   * `guard_threshold(9)`  — `throwUnless(36, 9 >= 7)` does NOT trip → returns 1.
 ///   * `guard_threshold(1)`  — `throwUnless(36, 1 >= 7)` trips    → io_event(36), call_exit None.
+///   * `guard_owner(7, 7)`   — `throw_unless(101, 7 == 7)` does NOT trip → returns 1.
+///   * `guard_owner(7, 8)`   — `throw_unless(101, 7 == 8)` trips  → io_event(101), call_exit None.
+///   * `guard_value(3)`      — `throw_if(102, 3 == 0)` does NOT trip → returns 1.
+///   * `guard_value(0)`      — `throw_if(102, 0 == 0)` trips      → io_event(102), call_exit None.
 ///
-/// EXACTLY two io_events fire (one per tripped gate); a third io_event
+/// EXACTLY four io_events fire (one per tripped gate); an io_event
 /// from a non-tripping gate would be a regression of the runtime-aware
 /// path back to the static-sweep behaviour and is the key thing this
-/// test guards against.  The metadata tag (`"TolkThrow"`) reuses the
-/// existing channel so the frontend's error log can render guards
-/// alongside unconditional throws.
+/// test guards against.  Each event carries the guard's own metadata
+/// tag (`"TolkThrowIf"` / `"TolkThrowUnless"`, asserted by
+/// `test_throw_unless_throw_if_test_guard_io_events`), distinct from
+/// the `"TolkThrow"` tag of an unconditional `throw`.
 #[test]
 fn test_throw_unless_throw_if_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1865,30 +1871,30 @@ fn test_throw_unless_throw_if_test_via_ct_print_full() {
             "main",
             "compute",
             "guard_amount",
-            "guard_threshold"
+            "guard_threshold",
+            "guard_owner",
+            "guard_value",
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(18), "steps; counts={counts}");
-    // Six calls: the `<toplevel>` root frame, compute (1),
-    // guard_amount (2 — once succeeding, once tripping),
-    // guard_threshold (2 — once succeeding, once tripping).
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    // EXACTLY two io_events — the tripping `throwIf(40, 0==0)` and
-    // the tripping `throwUnless(36, 1>=7)`.  Non-tripping guards
-    // must NOT emit io_events; that is the key M10 invariant
-    // separating runtime-aware emission from the legacy static
-    // sweep.
+    assert_eq!(counts["steps"].as_u64(), Some(28), "steps; counts={counts}");
+    // Ten calls: the `<toplevel>` root frame, compute (1), and each
+    // of guard_amount / guard_threshold / guard_owner / guard_value
+    // twice — once succeeding, once tripping.
+    assert_eq!(counts["calls"].as_u64(), Some(10), "calls; counts={counts}");
+    // EXACTLY four io_events — one per tripping guard.  Non-tripping
+    // guards must NOT emit io_events; that is the invariant separating
+    // runtime-aware emission from the legacy static sweep.
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(2),
+        Some(4),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 18 steps + 6 call_entry + 6 call_exit + 2 io = 32 events.
-    assert_eq!(events.len(), 32, "events.len()");
+    // 28 steps + 10 call_entry + 10 call_exit + 4 io = 52 events.
+    assert_eq!(events.len(), 52, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -1900,13 +1906,17 @@ fn test_throw_unless_throw_if_test_via_ct_print_full() {
             "guard_amount".to_string(),
             "guard_threshold".to_string(),
             "guard_threshold".to_string(),
+            "guard_owner".to_string(),
+            "guard_owner".to_string(),
+            "guard_value".to_string(),
+            "guard_value".to_string(),
         ],
     );
 
-    // Per-iteration variable trail.  `ok_a` and `ok_c` bind to 1
-    // (gate didn't trip); `ok_b` and `ok_d` are NOT bound (the
-    // tripping callee returned None so the caller's binding
-    // silently falls through, matching the recorder's
+    // Per-iteration variable trail.  `ok_a`, `ok_c`, `ok_e` and `ok_g`
+    // bind to 1 (gate didn't trip); `ok_b`, `ok_d`, `ok_f` and `ok_h`
+    // are NOT bound (the tripping callee returned None so the caller's
+    // binding silently falls through, matching the recorder's
     // "best-effort, never panic" discipline).  Similarly `total`
     // never binds because two of its operands are missing — the
     // arithmetic surfaces as a TVM tvm_exception, but the trace
@@ -1927,29 +1937,44 @@ fn test_throw_unless_throw_if_test_via_ct_print_full() {
             ("probe".into(), 9),
             ("ok_c".into(), 1),
             // probe_d = 1; guard_threshold(1) trips → Error(36);
-            // ok_d is NOT bound; `total` cannot compute.
+            // ok_d is NOT bound.
             ("probe_d".into(), 1),
             ("probe".into(), 1),
+            // guard_owner(7, 7) succeeds.
+            ("owner".into(), 7),
+            ("sender".into(), 7),
+            ("ok_e".into(), 1),
+            // guard_owner(7, 8) trips → Error(101); ok_f is NOT bound.
+            ("owner".into(), 7),
+            ("sender".into(), 8),
+            // guard_value(3) succeeds.
+            ("value".into(), 3),
+            ("ok_g".into(), 1),
+            // guard_value(0) trips → Error(102); ok_h is NOT bound;
+            // `total` cannot compute.
+            ("value".into(), 0),
         ],
     );
 
-    // Pin the exact io_event text + ordering.  First the throwIf
-    // fires inside guard_amount(0); then the throwUnless fires
-    // inside guard_threshold(1).
+    // Pin the exact io_event text + ordering: each text names the
+    // spelling the source used and the guard's exit code.
     let io_events: Vec<&serde_json::Value> = events
         .iter()
         .filter(|e| e["kind"] == "io" && e["io_kind"] == "Error")
         .collect();
-    assert_eq!(io_events.len(), 2, "exactly two Error events");
+    let io_texts: Vec<&str> = io_events
+        .iter()
+        .map(|e| e["text"].as_str().expect("io text"))
+        .collect();
     assert_eq!(
-        io_events[0]["text"].as_str(),
-        Some("throwIf: code 40"),
-        "first Error text"
-    );
-    assert_eq!(
-        io_events[1]["text"].as_str(),
-        Some("throwUnless: code 36"),
-        "second Error text"
+        io_texts,
+        vec![
+            "throwIf: code 40",
+            "throwUnless: code 36",
+            "throw_unless: code 101",
+            "throw_if: code 102",
+        ],
+        "Error texts in firing order"
     );
 
     // Returns: succeeding guards return Int(1); tripping guards
@@ -1971,6 +1996,10 @@ fn test_throw_unless_throw_if_test_via_ct_print_full() {
             ("guard_amount".into(), None),
             ("guard_threshold".into(), Some(1)),
             ("guard_threshold".into(), None),
+            ("guard_owner".into(), Some(1)),
+            ("guard_owner".into(), None),
+            ("guard_value".into(), Some(1)),
+            ("guard_value".into(), None),
             ("compute".into(), None),
         ],
     );
@@ -4866,6 +4895,103 @@ fn test_match_test_lexical_fallback_pin() {
             ("Active".to_string(), vec![39]),
             ("Failed".to_string(), vec![40]),
         ]
+    );
+}
+
+/// `throwIf` / `throwUnless`, and their `throw_if` / `throw_unless`
+/// spellings: a guard that trips raises one `Error` io_event on the
+/// guard's own step, tagged `TolkThrowIf` or `TolkThrowUnless`; a guard
+/// that holds raises nothing.  No event carries the `TolkThrow` tag of
+/// the static `throw` sweep, so the two kinds stay apart.
+#[test]
+fn test_throw_unless_throw_if_test_guard_io_events() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_throw_unless_throw_if_test_guard_io_events",
+        "throw_unless_throw_if_test.tolk",
+    ) else {
+        return;
+    };
+
+    // Each guard call in order: its function, the line of its guard, and
+    // the event it must raise (tag, text), if any.
+    type Raised = Option<(&'static str, &'static str)>;
+    let expected: [(&str, i64, Raised); 8] = [
+        ("guard_amount", 38, None),
+        (
+            "guard_amount",
+            38,
+            Some(("TolkThrowIf", "throwIf: code 40")),
+        ),
+        ("guard_threshold", 43, None),
+        (
+            "guard_threshold",
+            43,
+            Some(("TolkThrowUnless", "throwUnless: code 36")),
+        ),
+        ("guard_owner", 48, None),
+        (
+            "guard_owner",
+            48,
+            Some(("TolkThrowUnless", "throw_unless: code 101")),
+        ),
+        ("guard_value", 53, None),
+        (
+            "guard_value",
+            53,
+            Some(("TolkThrowIf", "throw_if: code 102")),
+        ),
+    ];
+
+    let io = events_of_kind(&doc, "io");
+    let guards: Vec<&serde_json::Value> = events_of_kind(&doc, "call_entry")
+        .into_iter()
+        .filter(|e| {
+            e["function"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("guard_"))
+        })
+        .collect();
+    assert_eq!(guards.len(), expected.len(), "guard calls");
+
+    let mut raised = 0;
+    for (entry, (function, line, want)) in guards.iter().zip(expected) {
+        assert_eq!(entry["function"], function, "guard call order");
+        let steps = frame_steps(&doc, entry);
+        let guard_steps: Vec<_> = steps.iter().filter(|s| s["line"] == line).collect();
+        assert_eq!(
+            guard_steps.len(),
+            1,
+            "{function}: line {line} is stepped once"
+        );
+        let step_ids: Vec<&serde_json::Value> = steps.iter().map(|s| &s["step_index"]).collect();
+        let here: Vec<_> = io
+            .iter()
+            .filter(|e| step_ids.contains(&&e["step_id"]))
+            .collect();
+        match want {
+            None => assert!(
+                here.is_empty(),
+                "{function}: a guard that holds raised {here:?}"
+            ),
+            Some((tag, text)) => {
+                assert_eq!(here.len(), 1, "{function}: one event for the tripped guard");
+                let event = here[0];
+                assert_eq!(event["io_kind"], "Error", "{event}");
+                assert_eq!(event["metadata"], tag, "{event}");
+                assert_eq!(event["text"], text, "{event}");
+                assert_eq!(
+                    event["step_id"], guard_steps[0]["step_index"],
+                    "{function}: the event sits on the guard's step"
+                );
+                raised += 1;
+            }
+        }
+    }
+    // Nothing else raised an event: no static sweep over the guards.
+    assert_eq!(io.len(), raised, "io events: {io:?}");
+    assert!(
+        io.iter().all(|e| e["metadata"] != "TolkThrow"),
+        "a guard event carries the static-sweep tag: {io:?}"
     );
 }
 

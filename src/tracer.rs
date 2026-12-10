@@ -157,15 +157,18 @@ enum Statement {
     /// `set_data(c);`.
     ExprStatement { expr: String, line: u32 },
     /// `throwIf(<code>, <cond>);` / `throwUnless(<code>, <cond>);`
+    /// (and the FunC-era spellings `throw_if` / `throw_unless`)
     /// — Tolk's pervasive guard idiom.  Unlike the unconditional
     /// `Throw` / static-sweep `Assert` variants, these MUST evaluate
     /// the condition at runtime and only fire the Error io_event
     /// when the gate actually trips (the `mode` field selects which
-    /// truth value trips it).  Implemented inline in
-    /// `execute_statement`; deliberately NOT walked by
-    /// `emit_error_events_for_program` so a non-tripping gate does
-    /// not produce a spurious io_event the way the static `throw` /
-    /// `assert` sweep does for unreachable failure markers.
+    /// truth value trips it).  The event is tagged `TolkThrowIf` /
+    /// `TolkThrowUnless` so it stays distinct from the static-sweep
+    /// `TolkThrow`.  Implemented inline in `execute_statement`;
+    /// deliberately NOT walked by `emit_error_events_for_program` so
+    /// a non-tripping gate does not produce a spurious io_event the
+    /// way the static `throw` / `assert` sweep does for unreachable
+    /// failure markers.
     GatedThrow {
         /// Raw exception-code expression (e.g. `"40"`, `"36"`).
         code: String,
@@ -177,6 +180,9 @@ enum Statement {
         /// (TON's `throwIf`); `Mode::Unless` = throw when cond is
         /// falsy (TON's `throwUnless`).
         mode: GateMode,
+        /// The guard's name as written in the source (`throwIf`,
+        /// `throw_if`, ...), echoed in the io_event text.
+        spelling: &'static str,
         line: u32,
     },
     /// `match (scrutinee) { Constructor => { ... }; Constructor(payload)
@@ -202,6 +208,16 @@ enum GateMode {
     If,
     /// `throwUnless(<code>, <cond>);` — trip when cond is falsy.
     Unless,
+}
+
+impl GateMode {
+    /// The io_event metadata tag of a tripped guard.
+    fn event_tag(self) -> &'static str {
+        match self {
+            GateMode::If => "TolkThrowIf",
+            GateMode::Unless => "TolkThrowUnless",
+        }
+    }
 }
 
 /// A single arm of a `match` statement.  `constructor` is the
@@ -1459,6 +1475,7 @@ impl TolkTracer {
                 code,
                 condition,
                 mode,
+                spelling,
                 line,
             } => {
                 // Emit a Step event for the guard line so the branch
@@ -1475,15 +1492,11 @@ impl TolkTracer {
                     GateMode::Unless => !cond_val,
                 };
                 if trips {
-                    let label = match mode {
-                        GateMode::If => "throwIf",
-                        GateMode::Unless => "throwUnless",
-                    };
-                    let message = format!("{label}: code {code}");
+                    let message = format!("{spelling}: code {code}");
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Error,
-                        "TolkThrow",
+                        mode.event_tag(),
                         &message,
                     );
                     // Propagate Aborted so enclosing loops / branches
@@ -2913,10 +2926,7 @@ fn parse_multi_message_directive(source: Option<&str>) -> Option<Vec<i64>> {
         } else {
             tok.parse::<i64>().ok()
         };
-        match parsed {
-            Some(n) => codes.push(n),
-            None => return None,
-        }
+        codes.push(parsed?);
     }
     Some(codes)
 }
@@ -3027,43 +3037,47 @@ fn parse_statement(line: &str, line_num: u32) -> Option<Statement> {
     // `throwUnless(<code>, <cond>);` — Tolk's gated-throw guard idiom
     // (the pervasive shape behind `throwIf(40, recipient == sender);`
     // and `throwUnless(36, msg::value() >= price);` in real-world
-    // contracts).  Both must evaluate the condition at runtime and
-    // only fire the matching Error io_event when the gate trips;
-    // implementation lives in the `Statement::GatedThrow` arm of
-    // `execute_statement`.  Be lenient about whitespace between the
-    // function name and the opening paren so both
-    // `throwIf(...)` and `throwIf (...)` parse.
-    for (prefix, mode) in [
-        ("throwIf(", GateMode::If),
-        ("throwIf (", GateMode::If),
-        ("throwUnless(", GateMode::Unless),
-        ("throwUnless (", GateMode::Unless),
+    // contracts), plus the FunC-era spellings `throw_if(...)` /
+    // `throw_unless(...)`.  All must evaluate the condition at
+    // runtime and only fire the matching Error io_event when the gate
+    // trips; implementation lives in the `Statement::GatedThrow` arm
+    // of `execute_statement`.  Be lenient about whitespace between the
+    // function name and the opening paren so both `throwIf(...)` and
+    // `throwIf (...)` parse.
+    for (spelling, mode) in [
+        ("throwIf", GateMode::If),
+        ("throwUnless", GateMode::Unless),
+        ("throw_if", GateMode::If),
+        ("throw_unless", GateMode::Unless),
     ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            // Strip the trailing `);` (and any extra semicolons) so
-            // we're left with the bare arg pair.
-            let inner = rest
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .trim_end_matches(')')
-                .trim();
-            // Split on the FIRST top-level comma — the first arg is
-            // the error code, the second is the condition expression
-            // (which may itself contain commas inside calls, e.g.
-            // `throwUnless(36, has_at_least(balance, price))`).
-            let parts = split_top_level_commas(inner);
-            if parts.len() >= 2 {
-                let code = parts[0].trim().to_string();
-                let condition = parts[1..].join(", ").trim().to_string();
-                if !code.is_empty() && !condition.is_empty() {
-                    return Some(Statement::GatedThrow {
-                        code,
-                        condition,
-                        mode,
-                        line: line_num,
-                    });
-                }
+        let Some(rest) = trimmed
+            .strip_prefix(spelling)
+            .and_then(|r| r.trim_start().strip_prefix('('))
+        else {
+            continue;
+        };
+        // Strip the trailing `);` (and any extra semicolons) so
+        // we're left with the bare arg pair.  Only the guard's own
+        // closing paren goes: a condition ending in a call
+        // (`has_at_least(balance, price))`) keeps its own.
+        let body = rest.trim().trim_end_matches(';').trim();
+        let inner = body.strip_suffix(')').unwrap_or(body).trim();
+        // Split on the FIRST top-level comma — the first arg is
+        // the error code, the second is the condition expression
+        // (which may itself contain commas inside calls, e.g.
+        // `throwUnless(36, has_at_least(balance, price))`).
+        let parts = split_top_level_commas(inner);
+        if parts.len() >= 2 {
+            let code = parts[0].trim().to_string();
+            let condition = parts[1..].join(", ").trim().to_string();
+            if !code.is_empty() && !condition.is_empty() {
+                return Some(Statement::GatedThrow {
+                    code,
+                    condition,
+                    mode,
+                    spelling,
+                    line: line_num,
+                });
             }
         }
     }
@@ -3697,6 +3711,58 @@ fun main(): int {
             }
             _ => panic!("expected Return"),
         }
+    }
+
+    /// Every guard spelling parses to a `GatedThrow` that keeps the
+    /// spelling and mode, and a condition ending in a call keeps its own
+    /// closing parenthesis.
+    #[test]
+    fn test_parse_statement_gated_throw_spellings() {
+        for (line, want_spelling, want_mode) in [
+            (
+                "throwUnless(36, has_at_least(balance, price));",
+                "throwUnless",
+                GateMode::Unless,
+            ),
+            (
+                "throw_unless(101, ok(x));",
+                "throw_unless",
+                GateMode::Unless,
+            ),
+            ("throwIf (40, value == 0);", "throwIf", GateMode::If),
+            ("throw_if(102, is_zero(v));", "throw_if", GateMode::If),
+        ] {
+            match parse_statement(line, 7) {
+                Some(Statement::GatedThrow {
+                    code,
+                    condition,
+                    mode,
+                    spelling,
+                    line: at,
+                }) => {
+                    let inner = &line[line.find('(').unwrap() + 1..line.rfind(')').unwrap()];
+                    let (want_code, want_cond) = inner.split_once(',').unwrap();
+                    assert_eq!(code, want_code.trim(), "{line}");
+                    assert_eq!(condition, want_cond.trim(), "{line}");
+                    assert_eq!(spelling, want_spelling, "{line}");
+                    assert!(
+                        matches!(
+                            (mode, want_mode),
+                            (GateMode::If, GateMode::If) | (GateMode::Unless, GateMode::Unless)
+                        ),
+                        "{line}"
+                    );
+                    assert_eq!(at, 7);
+                }
+                _ => panic!("expected GatedThrow for {line}"),
+            }
+        }
+        // A longer name that merely starts with a guard's spelling is not
+        // a guard.
+        assert!(!matches!(
+            parse_statement("throw_if_none(1, x);", 7),
+            Some(Statement::GatedThrow { .. })
+        ));
     }
 
     #[test]
