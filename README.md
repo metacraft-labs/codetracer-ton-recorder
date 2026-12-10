@@ -11,7 +11,9 @@ codetracer-ton-recorder compiles a Tolk program with the Tolk compiler, executes
 
 A differential oracle checks the capture path against the TON node's own TVM (the C++ emulator shipped in `@ton/sandbox`): the same call runs on both, and the oracle compares them step by step — code position, stack, gas — and reports the first step where they differ.
 
-It can also parse `vm_logs_full` output from `@ton/sandbox` and replay on-chain transactions.
+Why this capture path: the alternative was to parse the node's own `vm_logs_full` log. That log is a rendering of an execution rather than the execution: it holds only what it prints, its format is not a contract, and the node cuts each line at about 128 KiB, which a stack holding a continuation reaches. Observing tycho-vm directly gives every step's position, instruction, whole stack and gas; the node's log is still used, as the oracle's side of the comparison. What that buys is bounded by the oracle: both VMs run at TVM version 12 (tycho-vm's latest), while the network's configuration is at a later version, so agreement is agreement at version 12.
+
+Two further subcommands are not execution traces of a source program: `trace-sandbox` turns a `vm_logs_full` log into an instruction listing (step N on line N of a given file), and `replay` (an on-chain transaction from a Liteserver) is not implemented and always fails.
 
 ### Building
 
@@ -46,13 +48,13 @@ codetracer-ton-recorder check <tolk-file> --arg 10 --arg 32
 # agreement on all 8 steps (tycho-vm 8, node 8)
 ```
 
-Parse and trace from `@ton/sandbox` vm_logs_full output:
+Turn `@ton/sandbox` vm_logs_full output into an instruction listing (not a source-level trace; step N sits on line N of the given file):
 
 ```bash
 codetracer-ton-recorder trace-sandbox --vm-log <vm-log-file> --out-dir <dir>
 ```
 
-Replay an on-chain transaction:
+Replay an on-chain transaction (not implemented: fetching from a Liteserver always fails, and no trace is written):
 
 ```bash
 codetracer-ton-recorder replay --tx-hash <hash> --address <addr> --out-dir <dir>
@@ -73,7 +75,7 @@ Every run uses a fixed, reproducible context, the same on both VMs: TVM version 
 
 #### What a trace shows, and its limits
 
-Values are decoded to their Tolk types: integers, `bool`, `address`, structs (generic ones included), tensors, TVM tuples, unions, nullables, `string`, and a `Cell<T>` holding exactly a `T`. Anything else — a plain `cell`, `slice` or `builder`, a cell that does not hold its declared type — is shown as it is on the stack (`x{…} refs=n`), never as a guessed type. A variable is shown only when the compiler's stack layout at that step places it. An inlined call whose result goes straight into a variable, and a call a TVM exception unwound, have their return value shown as no value. A branch that compiles to no instruction of its own has no step. Calls into child VMs (`RUNVM`) are not supported.
+Values are decoded to their Tolk types: integers, `bool`, `address`, structs (generic ones included), tensors, TVM tuples, unions, nullables, `string`, and a `Cell<T>` holding exactly a `T`. Anything else — a plain `cell`, `slice` or `builder`, a cell that does not hold its declared type — is shown as it is on the stack (`x{…} refs=n`), never as a guessed type. A variable is shown only when the compiler's stack layout at that step places it. An inlined call whose result goes straight into a variable, and a call a TVM exception unwound, have their return value shown as no value; so does an argument the compiler folded into an inlined body. A program with two functions that compile to identical code is refused, since the compiler's marks cannot say which of them ran. A branch that compiles to no instruction of its own has no step. Calls into child VMs (`RUNVM`) are not supported.
 
 ### Architecture
 
@@ -84,8 +86,8 @@ Values are decoded to their Tolk types: integers, `bool`, `address`, structs (ge
 * `values.rs` — decodes stack values to Tolk types
 * `oracle.rs` — the differential oracle against the node's emulator
 * `recorder.rs` — compile, execute, write the trace
-* `sandbox.rs` — parser for `@ton/sandbox` vm_logs_full output
-* `replay.rs` — on-chain transaction replay
+* `sandbox.rs` — parser for `@ton/sandbox` vm_logs_full output, written as an instruction listing (`trace-sandbox`)
+* `replay.rs` — on-chain transaction replay (a stub: the Liteserver fetch is not implemented)
 
 ### Testing
 

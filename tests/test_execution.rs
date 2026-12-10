@@ -314,6 +314,16 @@ fn test_the_oracle_runs_and_can_disagree() {
             .expect("moved step noticed");
         assert_eq!((d.step, d.field), (k, "position"), "{label}: {report}");
 
+        // The node logging no position for step k, which is no implicit RET.
+        let mut unplaced = node.clone();
+        unplaced.steps[k].pos = None;
+        let report = oracle::compare(&observed.steps, &run, &unplaced);
+        let d = report
+            .first_disagreement
+            .as_ref()
+            .expect("a missing position noticed");
+        assert_eq!((d.step, d.field), (k, "position"), "{label}: {report}");
+
         // The gas left after step k is off by one: the gas remaining before
         // the next step, or, after the last, the run's gas used.
         let mut costly = observed.steps.clone();

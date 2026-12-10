@@ -100,6 +100,9 @@ impl ContinuationResolver {
     }
 }
 
+/// A parameter's type and the IR slots holding it.
+type Placed = (usize, Vec<i64>);
+
 /// Why a call that a TVM exception unwound has no return value.
 const UNWOUND: &str = "no return value: a TVM exception unwound this call";
 /// Why a returned value cannot be shown: the compiler's stack layout at the
@@ -107,6 +110,11 @@ const UNWOUND: &str = "no return value: a TVM exception unwound this call";
 /// whose result went straight into the caller's variables).
 const NOT_PLACED: &str =
     "return value not shown: the compiler's marks do not place it on the stack";
+/// Why an argument cannot be shown: the compiler gives the parameter no
+/// stack slot at the call (an inlined call with a constant argument, which
+/// the compiler folded into the body).
+const ARG_NOT_PLACED: &str =
+    "argument not shown: the compiler's marks give this parameter no stack slot";
 
 struct Binding {
     name: String,
@@ -361,12 +369,32 @@ impl<'a> TraceBuilder<'a> {
             })
             .unwrap_or_else(|| (std::path::PathBuf::from("<unknown>"), 0));
         let fn_id = self.writer.ensure_function_id(&name, &path, Line(line));
-        let mut args = Vec::new();
-        for (pname, ty, slots) in params {
-            if let Some(v) = self.value(ty, &slots, step, layout) {
-                let rec = self.record(&v);
-                args.push(self.writer.arg(&pname, rec));
+        // Every declared parameter, in order; one the marks do not place is
+        // shown as having no value rather than left out.
+        let declared: Vec<String> = info.map(|f| f.params.clone()).unwrap_or_default();
+        let mut ordered: Vec<(String, Option<Placed>)> = declared
+            .iter()
+            .map(|d| {
+                let placed = params
+                    .iter()
+                    .find(|(n, _, _)| n == d)
+                    .map(|(_, ty, slots)| (*ty, slots.clone()));
+                (d.clone(), placed)
+            })
+            .collect();
+        for (pname, ty, slots) in &params {
+            if !declared.contains(pname) {
+                ordered.push((pname.clone(), Some((*ty, slots.clone()))));
             }
+        }
+        let mut args = Vec::new();
+        for (pname, placed) in ordered {
+            let shown = placed.and_then(|(ty, slots)| self.value(ty, &slots, step, layout));
+            let rec = match shown {
+                Some(v) => self.record(&v),
+                None => self.no_value(ARG_NOT_PLACED),
+            };
+            args.push(self.writer.arg(&pname, rec));
         }
         self.writer.register_call(fn_id, args);
         self.summary.calls += 1;

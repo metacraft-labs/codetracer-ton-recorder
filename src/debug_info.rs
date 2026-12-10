@@ -235,6 +235,8 @@ pub struct FunctionInfo {
     pub return_ty: Option<usize>,
     pub ident: Option<SrcRange>,
     pub end: Option<SrcRange>,
+    /// The declared parameters' names, in order.
+    pub params: Vec<String>,
 }
 
 /// A struct declaration: its name and its fields' names and types.
@@ -430,6 +432,12 @@ impl DebugInfo {
                     return_ty: f["return_ty_idx"].as_u64().map(|i| i as usize),
                     ident: SrcRange::from_json(&f["ident_loc"]),
                     end: SrcRange::from_json(&f["end_loc"]),
+                    params: f["params"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p["name"].as_str().map(str::to_string))
+                        .collect(),
                 },
             );
         }

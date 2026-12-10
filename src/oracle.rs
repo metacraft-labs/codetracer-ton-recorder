@@ -13,8 +13,9 @@
 //! with the steps tycho-vm took, in order:
 //!
 //! 1. **position** — the code cell hash and bit offset of the instruction
-//!    (the node prints none for an implicit `RET`; there only the step itself
-//!    is compared);
+//!    (the node prints none for an implicit `RET`, and a step it gives no
+//!    position is a disagreement unless ours is one). The node prints the
+//!    bit offset only; the reference offset is not compared;
 //! 2. **stack** — the whole stack before the instruction. Integers and nulls
 //!    are compared exactly; cells, slices and builders by the representation
 //!    hash of their contents (the node prints them as BoCs); tuples item by
@@ -389,6 +390,14 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
                 ));
                 return report;
             }
+        } else if o.instruction != "implicit RET" {
+            // The node logs no position only for an implicit RET.
+            report.first_disagreement = Some(differ(
+                "position",
+                format!("{}:{} ({})", o.pos.cell_hash(), o.pos.bits, o.instruction),
+                "none logged".into(),
+            ));
+            return report;
         }
         let stack: Vec<String> = o.stack.iter().map(normalize_ours).collect();
         let comparable = if n.stack_truncated {

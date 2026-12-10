@@ -92,13 +92,17 @@ enum Commands {
     /// writes the trace of that execution as a CTFS bundle to `--out-dir`.
     Record(RecordArgs),
 
-    /// Parse @ton/sandbox vm_logs_full output and produce a CodeTracer trace.
+    /// Parse @ton/sandbox vm_logs_full output into an instruction listing.
+    ///
+    /// Not a source-level trace: the log carries no source positions, so
+    /// step N is placed on line N of the given file, one step per logged
+    /// instruction, with the top of the stack as `tos`.
     TraceSandbox(TraceSandboxArgs),
 
-    /// Replay an on-chain TON transaction and produce a CodeTracer trace.
+    /// Replay an on-chain TON transaction (not implemented).
     ///
-    /// Fetches the transaction and contract state from a Liteserver,
-    /// re-executes the TVM computation, and writes a CTFS trace bundle.
+    /// Fetching a transaction from a Liteserver is not implemented, so this
+    /// always fails without writing a trace.
     Replay(ReplayArgs),
 
     /// Check a Tolk program's execution against the TON node's own VM.

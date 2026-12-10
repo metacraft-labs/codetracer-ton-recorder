@@ -63,7 +63,9 @@ const PINS: &[Pin] = &[
         calls: &[
             "main(hash=51966, nanotons=1500) -> 53511",
             "ownerBits(hash=51966) -> raw x{80000000000000000000000000000000000000000000000000000000000000195FD_} refs=0",
-            "withFee(amount=1500) -> 1545",
+            // `withFee(…, 3)` is inlined with its constant folded in, so
+            // `feePercent` has no stack slot.
+            "withFee(amount=1500, feePercent=<no value>) -> 1545",
             "pack(owner=\"0:000000000000000000000000000000000000000000000000000000000000cafe\", amount=1545) -> raw x{80000000000000000000000000000000000000000000000000000000000000195FC40C13_} refs=0",
         ],
         must_step: &["25", "26", "27", "28", "29", "30", "31", "32", "33", "10", "14", "15", "16", "21"],
