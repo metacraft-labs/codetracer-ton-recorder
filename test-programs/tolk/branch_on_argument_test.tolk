@@ -1,5 +1,7 @@
 // The branch taken depends on `main`'s argument, which exists only at run
 // time: a trace of this program can only come from executing it.
+// Recorded with: --arg 20
+// and with: --arg 1
 
 fun bump(x: int): int {
     var s = x + 3;

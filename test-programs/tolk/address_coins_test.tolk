@@ -1,35 +1,34 @@
-// Exercises Tolk's TON-specific domain types `address` and `coin`.
-// Real-world TON contracts route value-bearing logic through these
-// types pervasively: every `onInternalMessage` handler binds the
-// caller's coin balance, the message value, and the message origin's
-// address before any contract-specific dispatch happens.
-//
-// Pre-this-fixture the recorder treated every type other than `int` /
-// `bool` / `<Struct>` as an unrecognised tag and silently lifted
-// `loadAddress()` to a plain `Int` ValueRecord regardless of the
-// declared LHS type.  Spec-compliant recording surfaces:
-//   * `address` as a structured `ValueRecord::Struct` carrying two
-//     fields (`workchain: int`, `hash: int`) — frontend / address-
-//     decoder consumers can render the pair as `<wc>:<hex-hash>`,
-//   * `coin` as a tagged `ValueRecord::Int` whose `type_id` resolves
-//     to the lazily-registered `coin` slot (NOT the generic `int`
-//     type_id) so consumers can route on the type before formatting
-//     the value as nanoton / TON.
-//
-// The handler's body seeds the message slice with a single int
-// payload (the sender address hash) and then reads it back via
-// `slice.loadAddress()`; the binding's `: address` annotation drives
-// the recorder's int-to-Address lift so the resulting trace carries
-// a real Struct value (workchain=0, hash=51966).
+// Exercises TON's domain types `address` and `coins`: an internal address
+// is parsed from workchain-0 bits holding a hash, then the address and a
+// fee-adjusted `coins` amount are serialized with `storeAddress` /
+// `storeCoins`, read back with `loadAddress` / `loadCoins`, and the address
+// is taken apart again. The hash and the amount come from the arguments.
+// Recorded with: --arg 51966 --arg 1500
 
-fun handle_message(myBalance: coin, msgValue: coin, msgFull: cell, msgBody: slice): int {
-    var sender_slice: slice = msgFull.beginParse();
-    var sender: address = sender_slice.loadAddress();
-    var combined: int = myBalance + msgValue;
-    return combined;
+@noinline
+fun ownerBits(hash: int): cell {
+    return beginCell().storeUint(0b100, 3).storeInt(0, 8).storeUint(hash, 256).endCell();
 }
 
-fun onInternalMessage(myBalance: coin, msgValue: coin, msgFull: cell, msgBody: slice): int {
-    var processed: int = handle_message(myBalance, msgValue, msgFull, msgBody);
-    return processed;
+fun withFee(amount: coins, feePercent: int): coins {
+    var fee = amount * feePercent / 100;
+    var total: coins = amount + fee;
+    return total;
+}
+
+@noinline
+fun pack(owner: address, amount: coins): cell {
+    return beginCell().storeAddress(owner).storeCoins(amount).endCell();
+}
+
+fun main(hash: int, nanotons: int): int {
+    var bits = ownerBits(hash).beginParse();
+    var owner = bits.loadAddress();
+    var amount = withFee(nanotons as coins, 3);
+    var s = pack(owner, amount).beginParse();
+    var readOwner = s.loadAddress();
+    var readAmount = s.loadCoins();
+    var (wc, readHash) = readOwner.getWorkchainAndHash();
+    assert (readOwner == owner) throw 101;
+    return wc + readHash + (readAmount as int);
 }

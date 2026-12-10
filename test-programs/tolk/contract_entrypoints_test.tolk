@@ -1,42 +1,33 @@
-// Exercises Tolk's actual on-chain entry-point hooks:
-// `onInternalMessage(...)` (invoked when the contract receives an
-// internal message from another contract) and `onExternalMessage(...)`
-// (invoked when the contract receives an external message from outside
-// the chain).  Real-world TON contracts do NOT declare a `main()` —
-// the TVM dispatches incoming messages directly to whichever of these
-// hooks matches the message kind.
-//
-// Pre-M10, the recorder hard-failed if `main()` wasn't present
-// (`evaluate_program` short-circuited with `eyre!("no main function")`).
-// Spec-compliant recording recognises both hooks as entry points: the
-// first declared hook merges into <toplevel> at depth 0 (same
-// rationale as the legacy `main()` arm), and any subsequent hook runs
-// as a normal nested call so its body opens a fresh call_entry /
-// call_exit pair.
-//
-// The recorder feeds synthetic `int(0)` actuals for every formal so
-// the body executes and surfaces step + var events.  Bigger fixtures
-// with richer entry-point signatures (Cells / Slices / message
-// payloads) will extend this stub once the recorder learns to
-// synthesise representative payloads.
+// The contract's own entry points: `onInternalMessage` (an internal message
+// from another contract) and `onExternalMessage` (a message from outside the
+// chain), each reading its message body. The message value is not read:
+// the recorder runs an entry point as the node runs a get-method call, so the
+// inbound-message parameters (`in.valueCoins`, `in.senderAddress`) are zero.
+// Recorded with: --internal-message --msg-value 5000 --msg-body-hex 0000000100000007
+// and with: --external-message --msg-body-hex 0000000300000009
 
-fun handle_internal(amount: int): int {
-    var doubled: int = amount + amount;
-    var ack: int = doubled + 1;
+fun handleInternal(op: int, amount: int): int {
+    var doubled = amount + amount;
+    var ack = doubled + op;
     return ack;
 }
 
-fun handle_external(seq: int): int {
-    var bumped: int = seq + 10;
+fun handleExternal(seq: int, step: int): int {
+    var bumped = seq + step;
     return bumped;
 }
 
-fun onInternalMessage(amount: int): int {
-    var processed: int = handle_internal(amount);
-    return processed;
+fun onInternalMessage(in: InMessage) {
+    var body = in.body;
+    var op = body.loadUint(32);
+    var amount = body.loadUint(32);
+    var processed = handleInternal(op, amount);
+    contract.setData(beginCell().storeUint(processed, 32).endCell());
 }
 
-fun onExternalMessage(seq: int): int {
-    var processed: int = handle_external(seq);
-    return processed;
+fun onExternalMessage(inMsg: slice) {
+    var seq = inMsg.loadUint(32);
+    var step = inMsg.loadUint(32);
+    var processed = handleExternal(seq, step);
+    contract.setData(beginCell().storeUint(processed, 32).endCell());
 }

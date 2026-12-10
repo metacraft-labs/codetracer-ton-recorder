@@ -18,11 +18,20 @@
 
 use eyre::{eyre, Result};
 use num_bigint::BigInt;
-use tycho_types::cell::{Cell, CellFamily, CellSlice, HashBytes};
-use tycho_types::models::{CurrencyCollection, IntAddr, StdAddr};
-use tycho_vm::{
-    DumpOutput, DumpResult, GasParams, NoLibraries, RcStackValue, SafeRc, SmcInfoBase, VmState,
+use tycho_types::cell::{Cell, CellBuilder, CellFamily, CellSlice, HashBytes};
+use tycho_types::models::{
+    CurrencyCollection, ExtInMsgInfo, IntAddr, IntMsgInfo, MsgInfo, OwnedMessage, StdAddr,
 };
+use tycho_types::num::Tokens;
+use tycho_vm::{
+    DumpOutput, DumpResult, GasParams, NoLibraries, OwnedCellSlice, RcStackValue, SafeRc,
+    SmcInfoBase, VmState, VmVersion,
+};
+
+/// The TVM version both the recorder's VM and the oracle's node VM run
+/// under: the newest tycho-vm implements (the node's own default config is
+/// newer, so the oracle lowers it to this one).
+pub const TVM_VERSION: u32 = 12;
 
 /// The inputs of one execution: a get-method call (or entry point) on a code
 /// cell, with the context the oracle reproduces exactly.
@@ -38,6 +47,84 @@ pub struct ExecParams {
     pub unix_time: u32,
     pub balance: u128,
     pub address: [u8; 32],
+    /// An inbound message for an entry point. When set, the stack is the
+    /// one the node gives `recv_internal` / `recv_external` (`args` must be
+    /// empty) and `method_id` must be 0 (internal) or -1 (external).
+    pub inbound: Option<Inbound>,
+}
+
+/// An inbound message handed to a contract's entry point.
+///
+/// The stack carries the message as a transaction would (balance, message
+/// value, the whole message cell, its body). The inbound-message parameters
+/// in `c7` (`INMSG_VALUE`, `INMSG_SRC`, ...) are those of a get-method run —
+/// all zero, source `addr_none` — because that is what the oracle's node
+/// emulator sets for a get-method call; a full transaction is not emulated.
+#[derive(Debug, Clone)]
+pub struct Inbound {
+    /// External (`recv_external`, selector -1) rather than internal.
+    pub external: bool,
+    /// The message value in nanotons (internal messages only).
+    pub value: u128,
+    pub body: Cell,
+}
+
+impl Inbound {
+    /// The message cell: an internal message from `addr_std 0:00..00` with
+    /// bounce set, or an external inbound message, addressed to `dst`.
+    pub fn message_cell(&self, dst: &IntAddr) -> Result<Cell> {
+        let info = if self.external {
+            MsgInfo::ExtIn(ExtInMsgInfo {
+                src: None,
+                dst: dst.clone(),
+                import_fee: Tokens::ZERO,
+            })
+        } else {
+            MsgInfo::Int(IntMsgInfo {
+                ihr_disabled: true,
+                bounce: true,
+                bounced: false,
+                src: StdAddr::default().into(),
+                dst: dst.clone(),
+                value: CurrencyCollection::new(self.value),
+                extra_flags: Default::default(),
+                fwd_fee: Tokens::ZERO,
+                created_lt: 0,
+                created_at: 0,
+            })
+        };
+        CellBuilder::build_from(OwnedMessage {
+            info,
+            init: None,
+            body: self.body.clone().into(),
+            layout: None,
+        })
+        .map_err(|e| eyre!("cannot build the inbound message: {e}"))
+    }
+}
+
+/// A cell holding the bytes `hex` spells (an empty cell for `""`).
+pub fn cell_from_hex(hex_bytes: &str) -> Result<Cell> {
+    let bytes = hex::decode(hex_bytes.trim())
+        .map_err(|e| eyre!("not a hex byte string: `{hex_bytes}`: {e}"))?;
+    if bytes.len() > 127 {
+        return Err(eyre!(
+            "a message body of more than 127 bytes does not fit one cell"
+        ));
+    }
+    let mut b = CellBuilder::new();
+    b.store_raw(&bytes, (bytes.len() * 8) as u16)
+        .and_then(|_| b.build())
+        .map_err(|e| eyre!("cannot build the message body: {e}"))
+}
+
+/// One item of the initial stack, as both tycho-vm and the oracle see it.
+#[derive(Debug, Clone)]
+pub enum StackArg {
+    Int(BigInt),
+    Cell(Cell),
+    /// A slice over the whole cell.
+    Slice(Cell),
 }
 
 impl ExecParams {
@@ -52,7 +139,56 @@ impl ExecParams {
             unix_time: 1_700_000_000,
             balance: 1_000_000_000,
             address: [0u8; 32],
+            inbound: None,
         }
+    }
+
+    /// A call of an entry point with an inbound message: `recv_internal`
+    /// (method 0) or, for an external message, `recv_external` (method -1).
+    pub fn with_inbound(code: Cell, inbound: Inbound) -> Self {
+        let method_id = if inbound.external { -1 } else { 0 };
+        Self {
+            inbound: Some(inbound),
+            ..Self::new(code, method_id, Vec::new())
+        }
+    }
+
+    pub fn account_addr(&self) -> IntAddr {
+        IntAddr::Std(StdAddr::new(0, HashBytes(self.address)))
+    }
+
+    /// The stack the call starts with, bottom first, method id last.
+    pub fn initial_stack(&self) -> Result<Vec<StackArg>> {
+        let mut stack = Vec::new();
+        match &self.inbound {
+            Some(inbound) => {
+                if !self.args.is_empty() {
+                    return Err(eyre!(
+                        "an entry point takes the inbound message, not arguments"
+                    ));
+                }
+                let expected = if inbound.external { -1 } else { 0 };
+                if self.method_id != expected {
+                    return Err(eyre!(
+                        "an {} message goes to method {expected}, not {}",
+                        if inbound.external {
+                            "external"
+                        } else {
+                            "internal"
+                        },
+                        self.method_id
+                    ));
+                }
+                let value = if inbound.external { 0 } else { inbound.value };
+                stack.push(StackArg::Int(BigInt::from(self.balance)));
+                stack.push(StackArg::Int(BigInt::from(value)));
+                stack.push(StackArg::Cell(inbound.message_cell(&self.account_addr())?));
+                stack.push(StackArg::Slice(inbound.body.clone()));
+            }
+            None => stack.extend(self.args.iter().cloned().map(StackArg::Int)),
+        }
+        stack.push(StackArg::Int(BigInt::from(self.method_id)));
+        Ok(stack)
     }
 }
 
@@ -185,14 +321,17 @@ fn c2_ptr(vm: &VmState<'_>) -> Option<*const ()> {
 
 /// Execute `params` on tycho-vm, reporting every step to `observer`.
 pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<Execution> {
-    let mut stack: Vec<RcStackValue> = params
-        .args
-        .iter()
-        .map(|a| SafeRc::new_dyn_value(a.clone()))
+    let stack: Vec<RcStackValue> = params
+        .initial_stack()?
+        .into_iter()
+        .map(|item| match item {
+            StackArg::Int(i) => SafeRc::new_dyn_value(i),
+            StackArg::Cell(c) => SafeRc::new_dyn_value(c),
+            StackArg::Slice(c) => SafeRc::new_dyn_value(OwnedCellSlice::new_allow_exotic(c)),
+        })
         .collect();
-    stack.push(SafeRc::new_dyn_value(BigInt::from(params.method_id)));
 
-    let addr = IntAddr::Std(StdAddr::new(0, HashBytes(params.address)));
+    let addr = params.account_addr();
     let smc_info = SmcInfoBase::new()
         .with_now(params.unix_time)
         .with_block_lt(0)
@@ -201,7 +340,11 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
         .with_account_balance(CurrencyCollection::new(params.balance))
         .with_account_addr(addr)
         .require_ton_v4()
-        .with_code(params.code.clone());
+        .with_code(params.code.clone())
+        // The node's get-method context: the TVM v11 layout of c7, with the
+        // empty inbound-message parameters a get-method call has.
+        .require_ton_v6()
+        .require_ton_v11();
 
     let mut vm = VmState::builder()
         .with_code(params.code.clone())
@@ -209,6 +352,7 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
         .with_stack(stack)
         .with_init_selector(false)
         .with_smc_info(smc_info)
+        .with_version(VmVersion::Ton(TVM_VERSION))
         .with_gas(GasParams {
             max: params.gas_limit,
             limit: params.gas_limit,

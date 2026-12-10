@@ -1,5 +1,6 @@
 // Two cells on the stack: one whose contents the compiler knows (`Cell<Point>`)
 // and one it does not (a plain `cell`).
+// Recorded with: --arg 5
 
 struct Point {
     x: int32;

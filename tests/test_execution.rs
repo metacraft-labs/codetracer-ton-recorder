@@ -10,7 +10,8 @@
 //!   the same run yields no steps at all.
 //! * `test_the_oracle_runs_and_can_disagree` — the observed execution agrees
 //!   step by step with the TON node's own emulator over the fixture corpus,
-//!   and a single injected step defect is reported at exactly that step.
+//!   over every fixture and each invocation its header states, and a single
+//!   injected step defect is reported at exactly that step.
 //! * `test_a_cell_that_cannot_be_typed_is_shown_untyped` — a `cell` whose
 //!   contents have no source type is shown raw, a `Cell<Point>` is shown as a
 //!   `Point`.
@@ -24,16 +25,17 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use codetracer_ton_recorder::execution::{execute, CollectSteps, ExecParams};
+use codetracer_ton_recorder::execution::{execute, CollectSteps};
 use codetracer_ton_recorder::oracle;
-use codetracer_ton_recorder::recorder::{record_with, RecordOptions};
-use common::{ct_print_absent, ct_print_path, ct_print_required};
+use codetracer_ton_recorder::recorder::{exec_params, record_with, RecordOptions};
+use common::{
+    ct_print_absent, ct_print_path, ct_print_required, fixtures_dir, options_from_flags,
+    recorded_invocations,
+};
 use num_bigint::BigInt;
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("test-programs/tolk")
-        .join(name)
+    fixtures_dir().join(name)
 }
 
 /// Record `program` with `options` and decode the trace with
@@ -98,7 +100,7 @@ fn last_value<'a>(doc: &'a serde_json::Value, var: &str) -> Option<&'a serde_jso
         .flat_map(|e| e["vars"].as_array().into_iter().flatten())
         .filter(|v| v["varname"] == var)
         .map(|v| &v["value"])
-        .last()
+        .next_back()
 }
 
 fn int_of(v: &serde_json::Value) -> i64 {
@@ -128,20 +130,21 @@ fn test_steps_come_from_execution_not_from_a_source_walk() {
     assert_eq!(
         program_steps(&taken),
         vec![
-            main(9),
-            bump(4),
-            bump(5),
-            bump(5),
+            main(11),
+            main(12),
             bump(6),
-            main(10),
-            main(11),
-            main(11),
-            main(11),
+            bump(7),
+            bump(7),
+            bump(8),
             main(12),
-            main(12),
+            main(13),
+            main(13),
+            main(13),
             main(14),
+            main(14),
+            main(16),
         ],
-        "the run with x = 20 takes the branch at line 11"
+        "the run with x = 20 takes the branch at line 13"
     );
     assert_eq!(int_of(last_value(&taken, "y").unwrap()), 45);
     let exits: Vec<_> = events(&taken)
@@ -163,18 +166,19 @@ fn test_steps_come_from_execution_not_from_a_source_walk() {
     assert_eq!(
         program_steps(&skipped),
         vec![
-            main(9),
-            bump(4),
-            bump(5),
-            bump(5),
+            main(11),
+            main(12),
             bump(6),
-            main(10),
-            main(11),
-            main(11),
-            main(11),
-            main(14),
+            bump(7),
+            bump(7),
+            bump(8),
+            main(12),
+            main(13),
+            main(13),
+            main(13),
+            main(16),
         ],
-        "the run with x = 1 skips line 12"
+        "the run with x = 1 skips line 14"
     );
     assert_eq!(int_of(last_value(&skipped, "y").unwrap()), 8);
 
@@ -215,26 +219,47 @@ fn test_steps_come_from_execution_not_from_a_source_walk() {
     );
 }
 
-/// The corpus the oracle checks: every fixture with a `main` entry, with the
-/// arguments it is recorded with.
-fn oracle_corpus() -> Vec<(PathBuf, Vec<i64>)> {
-    vec![
-        (fixture("branch_on_argument_test.tolk"), vec![20]),
-        (fixture("branch_on_argument_test.tolk"), vec![1]),
-        (fixture("typed_untyped_cells_test.tolk"), vec![5]),
-        (fixture("flow_test.tolk"), vec![]),
-    ]
+/// The corpus the oracle checks: every fixture, with each invocation its
+/// header says it is recorded with. Only the two files that cannot run are
+/// left out, and the test fails if any other fixture states no invocation.
+fn oracle_corpus() -> Vec<(PathBuf, RecordOptions, String)> {
+    let not_runnable = ["imports_helpers.tolk", "rejected_by_compiler_test.tolk"];
+    let mut files: Vec<PathBuf> = std::fs::read_dir(fixtures_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "tolk"))
+        .collect();
+    files.sort();
+    let mut corpus = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let invocations = recorded_invocations(&file);
+        if not_runnable.contains(&name.as_str()) {
+            assert!(invocations.is_empty(), "{name} is not runnable");
+            continue;
+        }
+        assert!(
+            !invocations.is_empty(),
+            "{name} states no `// Recorded with:` invocation"
+        );
+        for flags in invocations {
+            let label = format!("{name} {}", flags.join(" "));
+            corpus.push((file.clone(), options_from_flags(&flags), label));
+        }
+    }
+    assert!(
+        corpus.len() >= 25,
+        "the corpus covers the fixtures: {}",
+        corpus.len()
+    );
+    corpus
 }
 
 #[test]
 fn test_the_oracle_runs_and_can_disagree() {
-    for (program, values) in oracle_corpus() {
+    for (program, options, label) in oracle_corpus() {
         let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
-        let params = ExecParams::new(
-            compiled.code.clone(),
-            0,
-            values.iter().map(|&v| BigInt::from(v)).collect(),
-        );
+        let params = exec_params(&compiled, &options).unwrap();
         let mut observed = CollectSteps::default();
         let run = execute(&params, &mut observed).unwrap();
         let node = oracle::run_on_node(&params).unwrap();
@@ -242,31 +267,38 @@ fn test_the_oracle_runs_and_can_disagree() {
         let clean = oracle::compare(&observed.steps, &run, &node);
         assert!(
             clean.agrees(),
-            "{}: tycho-vm and the node disagree: {clean}",
-            program.display()
+            "{label}: tycho-vm and the node disagree: {clean}"
         );
-        eprintln!("{}: {clean}", program.display());
+        eprintln!("{label}: {clean}");
         assert_eq!(clean.steps_compared, node.steps.len());
         assert!(
             node.steps.iter().all(|s| s.gas_after.is_some()),
             "every node step reports its gas, so gas is compared at every step"
         );
-        assert!(clean.steps_compared >= 3, "{}: {clean}", program.display());
+        assert!(clean.steps_compared >= 3, "{label}: {clean}");
 
-        // The injected case, run alongside: one step's stack changed.
-        let k = observed.steps.len() / 2;
+        // The injected case, run alongside: one step's stack changed, at
+        // the bottom (a node log line cut short still shows the bottom).
+        // The step is one whose position both VMs give as a bit offset (the
+        // node logs none for an implicit RET, and the jump target for an
+        // implicit JMPREF).
+        let k = (observed.steps.len() / 2..observed.steps.len())
+            .find(|&i| {
+                observed.steps[i].instruction != "implicit JMPREF" && node.steps[i].pos.is_some()
+            })
+            .expect("a step with a bit offset");
         let mut defective = observed.steps.clone();
         defective[k]
             .stack
-            .push(tycho_vm::SafeRc::new_dyn_value(BigInt::from(424242)));
+            .insert(0, tycho_vm::SafeRc::new_dyn_value(BigInt::from(424242)));
         let report = oracle::compare(&defective, &run, &node);
         let d = report
             .first_disagreement
             .as_ref()
-            .unwrap_or_else(|| panic!("{}: the injected defect went unnoticed", program.display()));
-        assert_eq!(d.step, k, "{}: {report}", program.display());
-        assert_eq!(d.field, "stack", "{}: {report}", program.display());
-        eprintln!("{}: injected: {report}", program.display());
+            .unwrap_or_else(|| panic!("{label}: the injected defect went unnoticed"));
+        assert_eq!(d.step, k, "{label}: {report}");
+        assert_eq!(d.field, "stack", "{label}: {report}");
+        eprintln!("{label}: injected: {report}");
 
         // A changed code position is caught too.
         let mut moved = observed.steps.clone();
@@ -276,7 +308,7 @@ fn test_the_oracle_runs_and_can_disagree() {
             .first_disagreement
             .as_ref()
             .expect("moved step noticed");
-        assert_eq!((d.step, d.field), (k, "position"), "{report}");
+        assert_eq!((d.step, d.field), (k, "position"), "{label}: {report}");
     }
 }
 

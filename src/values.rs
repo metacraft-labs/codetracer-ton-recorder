@@ -17,8 +17,14 @@
 //! | `address` | a slice holding a standard internal address | `wc:hex` |
 //! | struct | one slot per field | the struct, field by field |
 //! | tensor `(A, B)` | one slot per item | a tuple |
+//! | TVM tuple `[A, B]` (one-slot items) | a tuple | a tuple |
 //! | `T?` (one-slot `T`) | null or a `T` | null or the `T` |
+//! | `T?` (wider `T`) | `T`'s slots and a tag (0: null) | null or the `T` |
+//! | union `A \| B` | nulls, the variant's slots, its tag | the variant, by name |
+//! | `string` | a cell or slice of whole bytes (a snake chain) | the UTF-8 text |
 //! | `Cell<T>` | a cell | the `T` loaded from it, if it holds exactly a `T` |
+//!
+//! An alias is decoded as its target and shown under the alias's name.
 //!
 //! Limits, each shown raw rather than guessed:
 //!
@@ -26,8 +32,11 @@
 //! * a `Cell<T>` whose bits do not load as exactly one `T` (too short, bits
 //!   left over, a prefix that does not match, or a field type inside `T`
 //!   that is not in the table);
-//! * unions, wide nullables, TVM tuples, continuations and any type kind not
-//!   in the table;
+//! * a union or wide nullable whose tag names no variant, or whose padding
+//!   slots are not null;
+//! * a `string` that is not whole bytes of valid UTF-8;
+//! * TVM tuples with wider items, continuations and any type kind not in
+//!   the table;
 //! * a value whose stack item does not have the type's stack shape (an
 //!   integer where a cell is expected, ...).
 
@@ -65,6 +74,16 @@ pub enum Shown {
     Tensor {
         ty: String,
         items: Vec<Shown>,
+    },
+    Text {
+        text: String,
+        ty: String,
+    },
+    /// One variant of a union.
+    Variant {
+        ty: String,
+        variant: String,
+        value: Box<Shown>,
     },
     /// The value as it is on the stack, because its source type cannot be
     /// determined or it does not decode as that type.
@@ -135,6 +154,9 @@ fn untyped(ty: String, items: &[RcStackValue]) -> Shown {
 /// How many stack slots a value of type `idx` takes, if known.
 pub fn width(debug: &DebugInfo, idx: usize) -> Option<usize> {
     let t = debug.ty(idx)?;
+    if let Some(w) = t["stack_width"].as_u64() {
+        return Some(w as usize);
+    }
     Some(match t["kind"].as_str()? {
         "void" => 0,
         "StructRef" => {
@@ -215,9 +237,58 @@ pub fn decode(debug: &DebugInfo, idx: usize, items: &[RcStackValue]) -> Shown {
             Shown::Struct { ty, fields }
         }
         "AliasRef" => match t["alias_name"].as_str().and_then(|n| debug.aliases.get(n)) {
-            Some(&target) => decode(debug, target, items),
+            Some(&target) => renamed(decode(debug, target, items), ty),
             None => untyped(ty, items),
         },
+        "shapedTuple" => {
+            let Some(tuple) = items[0].as_tuple() else {
+                return untyped(ty, items);
+            };
+            let kinds: Vec<usize> = t["items_ty_idx"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.as_u64().map(|i| i as usize))
+                .collect();
+            if kinds.len() != tuple.len() || kinds.iter().any(|&k| width(debug, k) != Some(1)) {
+                return untyped(ty, items);
+            }
+            let out = kinds
+                .iter()
+                .zip(tuple.iter())
+                .map(|(&k, v)| decode(debug, k, std::slice::from_ref(v)))
+                .collect();
+            Shown::Tensor { ty, items: out }
+        }
+        "string" => match string_bytes(&items[0]).and_then(|b| String::from_utf8(b).ok()) {
+            Some(text) => Shown::Text { text, ty },
+            None => untyped(ty, items),
+        },
+        "union" => {
+            let variants: Vec<(usize, u64)> = t["variants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    Some((
+                        v["variant_ty_idx"].as_u64()? as usize,
+                        v["stack_type_id"].as_u64()?,
+                    ))
+                })
+                .collect();
+            tagged(debug, ty, items, &variants)
+        }
+        "nullable" if items.len() > 1 => {
+            let (Some(inner), Some(tag)) =
+                (t["inner_ty_idx"].as_u64(), t["stack_type_id"].as_u64())
+            else {
+                return untyped(ty, items);
+            };
+            match tagged(debug, ty.clone(), items, &[(inner as usize, tag)]) {
+                Shown::Variant { value, .. } => *value,
+                other => other,
+            }
+        }
         "tensor" => {
             let mut out = Vec::new();
             let mut at = 0;
@@ -254,6 +325,86 @@ pub fn decode(debug: &DebugInfo, idx: usize, items: &[RcStackValue]) -> Shown {
             }
         }
         _ => untyped(ty, items),
+    }
+}
+
+/// `shown` under the name `ty` (an alias's name for its target's value).
+fn renamed(shown: Shown, ty: String) -> Shown {
+    match shown {
+        Shown::Int { value, .. } => Shown::Int { value, ty },
+        Shown::Bool { value, .. } => Shown::Bool { value, ty },
+        Shown::Null { .. } => Shown::Null { ty },
+        Shown::Address { text, .. } => Shown::Address { text, ty },
+        Shown::Struct { fields, .. } => Shown::Struct { ty, fields },
+        Shown::Tensor { items, .. } => Shown::Tensor { ty, items },
+        Shown::Text { text, .. } => Shown::Text { text, ty },
+        Shown::Variant { variant, value, .. } => Shown::Variant { ty, variant, value },
+        Shown::Untyped { raw, .. } => Shown::Untyped { ty, raw },
+    }
+}
+
+/// A tagged value — `[null, ..., the variant's slots, tag]`, the variant's
+/// slots right-aligned — among `variants` (type, tag). Tag 0 is null.
+fn tagged(
+    debug: &DebugInfo,
+    ty: String,
+    items: &[RcStackValue],
+    variants: &[(usize, u64)],
+) -> Shown {
+    let Some((tag_item, payload)) = items.split_last() else {
+        return untyped(ty, items);
+    };
+    let Some(tag) = tag_item
+        .as_int()
+        .and_then(|i| u64::try_from(i.clone()).ok())
+    else {
+        return untyped(ty, items);
+    };
+    if tag == 0 {
+        return if payload.iter().all(|v| v.is_null()) {
+            Shown::Null { ty }
+        } else {
+            untyped(ty, items)
+        };
+    }
+    let Some(&(variant, _)) = variants.iter().find(|(_, t)| *t == tag) else {
+        return untyped(ty, items);
+    };
+    let Some(w) = width(debug, variant).filter(|&w| w <= payload.len()) else {
+        return untyped(ty, items);
+    };
+    let (pad, slots) = payload.split_at(payload.len() - w);
+    if !pad.iter().all(|v| v.is_null()) {
+        return untyped(ty, items);
+    }
+    Shown::Variant {
+        ty,
+        variant: debug.type_name(variant),
+        value: Box::new(decode(debug, variant, slots)),
+    }
+}
+
+/// The bytes of a cell or slice in snake format: whole bytes in each cell,
+/// the rest in its only reference.
+fn string_bytes(v: &RcStackValue) -> Option<Vec<u8>> {
+    let mut slice = match (v.as_cell(), v.as_cell_slice()) {
+        (Some(c), _) => c.as_slice().ok()?,
+        (None, Some(s)) => s.apply(),
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        let bits = slice.size_bits();
+        if bits % 8 != 0 || slice.size_refs() > 1 {
+            return None;
+        }
+        for _ in 0..bits / 8 {
+            out.push(slice.load_u8().ok()?);
+        }
+        if slice.size_refs() == 0 {
+            return Some(out);
+        }
+        slice = slice.load_reference_as_slice().ok()?;
     }
 }
 

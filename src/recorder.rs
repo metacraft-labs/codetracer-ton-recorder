@@ -13,7 +13,7 @@ use eyre::{eyre, Result};
 use num_bigint::BigInt;
 
 use crate::compile::{compile, CompiledTolk};
-use crate::execution::{execute, CollectSteps, ExecParams, StepObserver, VmStep};
+use crate::execution::{execute, CollectSteps, ExecParams, Inbound, StepObserver, VmStep};
 use crate::tracer::TraceBuilder;
 
 /// How to record a program.
@@ -28,6 +28,10 @@ pub struct RecordOptions {
     /// so the trace holds no program steps: everything a trace shows comes
     /// from the observed execution.
     pub capture: bool,
+    /// An inbound message for the contract's entry point
+    /// (`onInternalMessage` / `onExternalMessage`). Exclusive with `method`
+    /// and `args`.
+    pub inbound: Option<Inbound>,
 }
 
 impl Default for RecordOptions {
@@ -36,6 +40,7 @@ impl Default for RecordOptions {
             method: None,
             args: Vec::new(),
             capture: true,
+            inbound: None,
         }
     }
 }
@@ -72,6 +77,29 @@ pub fn entry_method(compiled: &CompiledTolk, options: &RecordOptions) -> Result<
     }
 }
 
+/// The execution `options` ask for on `compiled`.
+pub fn exec_params(compiled: &CompiledTolk, options: &RecordOptions) -> Result<ExecParams> {
+    match &options.inbound {
+        Some(inbound) => {
+            if options.method.is_some() || !options.args.is_empty() {
+                return Err(eyre!(
+                    "an inbound message goes to the contract's entry point: \
+                     no method or arguments can be given with it"
+                ));
+            }
+            Ok(ExecParams::with_inbound(
+                compiled.code.clone(),
+                inbound.clone(),
+            ))
+        }
+        None => Ok(ExecParams::new(
+            compiled.code.clone(),
+            entry_method(compiled, options)?,
+            options.args.clone(),
+        )),
+    }
+}
+
 /// Record a Tolk execution trace with the default options (method `main`,
 /// no arguments).
 pub fn record(source_path: &Path, out_dir: &Path) -> Result<()> {
@@ -85,8 +113,7 @@ pub fn record_with(
     options: &RecordOptions,
 ) -> Result<RecordOutcome> {
     let compiled = compile(source_path)?;
-    let method_id = entry_method(&compiled, options)?;
-    let params = ExecParams::new(compiled.code.clone(), method_id, options.args.clone());
+    let params = exec_params(&compiled, options)?;
 
     let mut observed = CollectSteps::default();
     let run = if options.capture {
@@ -97,7 +124,8 @@ pub fn record_with(
 
     std::fs::create_dir_all(out_dir)?;
     let program = compiled.entry.to_string_lossy().into_owned();
-    let mut writer = create_trace_writer(&program, &[], TraceEventsFileFormat::Ctfs);
+    let recorded_args: Vec<String> = options.args.iter().map(|a| a.to_string()).collect();
+    let mut writer = create_trace_writer(&program, &recorded_args, TraceEventsFileFormat::Ctfs);
     writer
         .begin_writing_trace_events(&out_dir.join("trace.bin"))
         .map_err(|e| eyre!("{e}"))?;

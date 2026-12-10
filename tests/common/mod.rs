@@ -54,3 +54,61 @@ pub fn ct_print_absent(test_name: &str, ct_print: &Path, required: bool) -> bool
     eprintln!("SKIP: {test_name} requires {hint}");
     true
 }
+
+/// The directory of the Tolk fixtures.
+#[allow(dead_code)]
+pub fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-programs/tolk")
+}
+
+/// The invocations a fixture is recorded with, as its header states them:
+/// one `// Recorded with: <flags>` line, then any `// and with: <flags>`
+/// lines, each the `record` flags of one recording.
+#[allow(dead_code)]
+pub fn recorded_invocations(program: &Path) -> Vec<Vec<String>> {
+    let text = std::fs::read_to_string(program).expect("read fixture");
+    text.lines()
+        .filter_map(|l| {
+            l.strip_prefix("// Recorded with:")
+                .or_else(|| l.strip_prefix("// and with:"))
+        })
+        .map(|flags| flags.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+/// The recorder options the `record` flags of one invocation ask for
+/// (`--arg`, `--method`, `--internal-message`, `--external-message`,
+/// `--msg-value`, `--msg-body-hex`).
+#[allow(dead_code)]
+pub fn options_from_flags(flags: &[String]) -> codetracer_ton_recorder::recorder::RecordOptions {
+    use codetracer_ton_recorder::execution::{cell_from_hex, Inbound};
+    let mut options = codetracer_ton_recorder::recorder::RecordOptions::default();
+    let (mut internal, mut external, mut value, mut body) = (false, false, 0u128, String::new());
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        let mut next = || {
+            it.next()
+                .unwrap_or_else(|| panic!("{flag} needs a value"))
+                .clone()
+        };
+        match flag.as_str() {
+            "--arg" => options
+                .args
+                .push(next().parse().expect("an integer argument")),
+            "--method" => options.method = Some(next()),
+            "--internal-message" => internal = true,
+            "--external-message" => external = true,
+            "--msg-value" => value = next().parse().expect("a message value"),
+            "--msg-body-hex" => body = next(),
+            other => panic!("unknown recording flag {other}"),
+        }
+    }
+    if internal || external {
+        options.inbound = Some(Inbound {
+            external,
+            value,
+            body: cell_from_hex(&body).expect("a message body"),
+        });
+    }
+    options
+}

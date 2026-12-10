@@ -51,8 +51,13 @@ use crate::values::{self, Shown};
 /// nearest key starting at or before it.
 #[derive(Default)]
 pub struct ContinuationResolver {
-    starts: HashMap<(HashBytes, u16, u8), Vec<(u16, u8, HashBytes)>>,
+    starts: HashMap<ContinuationEnd, Vec<KeyedStart>>,
 }
+
+/// A cell and where a continuation's code ends in it (bits, refs).
+type ContinuationEnd = (HashBytes, u16, u8);
+/// A continuation start that is a mark key: bits, refs, its key hash.
+type KeyedStart = (u16, u8, HashBytes);
 
 impl ContinuationResolver {
     pub fn resolve(
@@ -214,9 +219,24 @@ impl<'a> TraceBuilder<'a> {
             match mark {
                 Mark::Stack { slots } => layout = Some(slots),
                 Mark::EnterFun {
-                    f_idx, is_builtin, ..
+                    f_idx,
+                    is_builtin,
+                    range,
+                    ..
                 } => {
                     let inside_builtin = self.in_builtin();
+                    // The compiler marks a statement's location after its
+                    // expression is evaluated, so the call itself is named
+                    // only here: step its line in the caller before entering.
+                    if let Some(range) = range {
+                        let depth = self.frames.len();
+                        if !is_builtin
+                            && self.frames.last().is_some_and(|f| f.registered)
+                            && self.last_step != Some((range.file_id, range.line, depth))
+                        {
+                            self.loc(range, step, layout.as_deref());
+                        }
+                    }
                     self.frames.push(Frame {
                         f_idx,
                         builtin: is_builtin || inside_builtin,
@@ -353,7 +373,9 @@ impl<'a> TraceBuilder<'a> {
         }
         self.frames.pop();
         let ret_ty = self.debug.functions.get(&f_idx).and_then(|f| f.return_ty);
+        // A function returning nothing (`void`) leaves no slots.
         let value = ret_ty
+            .filter(|_| !ret_slots.is_empty())
             .and_then(|ty| self.value(ty, ret_slots, step, layout))
             .map(|v| self.record(&v))
             .unwrap_or(NONE_VALUE);
@@ -473,6 +495,15 @@ impl<'a> TraceBuilder<'a> {
                     type_id: self.type_id(TypeKind::Tuple, ty),
                 }
             }
+            Shown::Text { text, ty } => ValueRecord::String {
+                text: text.clone(),
+                type_id: self.type_id(TypeKind::String, ty),
+            },
+            Shown::Variant { ty, variant, value } => ValueRecord::Variant {
+                discriminator: variant.clone(),
+                contents: Box::new(self.record(value)),
+                type_id: self.type_id(TypeKind::Variant, ty),
+            },
             Shown::Untyped { ty, raw } => ValueRecord::Raw {
                 r: raw.clone(),
                 type_id: self.type_id(TypeKind::Raw, ty),

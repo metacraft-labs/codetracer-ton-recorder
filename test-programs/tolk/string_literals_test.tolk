@@ -1,42 +1,25 @@
-// Exercises Tolk's string-literal coverage: `"abc"` UTF-8 text
-// literals, `0x"abcd"` hex slice literals, and the `;;` single-line
-// comment marker (Tolk's FunC-derived alternative to `//`).
-//
-// Real-world TON contracts use these pervasively for op-code
-// constants, content URIs, and prefix matching against incoming
-// message bodies.  Pre-this-fixture the recorder dropped both
-// literal flavours on the floor (the int-only TVM expression
-// pipeline doesn't recognise them, and the recorder-side
-// `try_eval_ton_call` only knew about `beginCell()` family calls).
-//
-// Spec-compliant recording surfaces each helper's slice binding as a
-// real `ValueRecord::Raw` with a payload tag that distinguishes the
-// two encodings: a hex literal MUST surface as `kind == "Raw"` whose
-// `r:` payload starts with `Slice<hex>` and carries the parsed
-// nibbles, while a text literal MUST surface with `r:` starting with
-// `Slice<text>` and carrying the UTF-8 codepoints.  This lets a
-// downstream consumer tell `0x"abcd"` apart from `"abcd"` even
-// though both share the `Raw` ValueRecord wrapper.
+// Exercises string literals: a "text" literal is a `string` (a cell of
+// snake-formatted bytes), `.hexToSlice()` and `.literalSlice()` give
+// slice constants, and `.crc32()` hashes a literal at compile time.
+// The argument selects which text literal is used.
+// Recorded with: --arg 1
 
-;; This is a Tolk-style single-line comment (FunC double-semicolon).
-;; The recorder must tolerate it and continue parsing.
+const OP_TRANSFER = "transfer".crc32();
 
-fun build_text_slice() {
-    var s = "abc";
-    return s;
+fun pick(which: int): string {
+    if (which == 0) {
+        return "abc";
+    }
+    return "hello, ton";
 }
 
-fun build_hex_slice() {
-    var s = 0x"abcd";
-    return s;
-}
-
-fun compute(): int {
-    var t = build_text_slice();
-    var h = build_hex_slice();
-    return 0;
-}
-
-fun main(): int {
-    return compute();
+fun main(which: int): int {
+    var text = pick(which);
+    var len = text.beginParse().remainingBitsCount() / 8;
+    var hex: slice = "abcd".hexToSlice();
+    var hexByte = hex.loadUint(8);
+    var raw: slice = "xyz".literalSlice();
+    var first = raw.loadUint(8);
+    var op = OP_TRANSFER & 0xFFFF;
+    return len * 1000000 + hexByte * 1000 + first + op;
 }

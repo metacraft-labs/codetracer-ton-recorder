@@ -35,7 +35,7 @@ use tycho_types::cell::{Cell, CellBuilder};
 use tycho_vm::RcStackValue;
 
 use crate::compile::run_helper;
-use crate::execution::{ExecParams, Execution, VmStep};
+use crate::execution::{ExecParams, Execution, StackArg, VmStep};
 
 /// One step of the node's VM log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,10 @@ pub struct NodeStep {
     pub instruction: String,
     /// Gas remaining after the instruction.
     pub gas_after: Option<i64>,
+    /// The node cut its log line short (it truncates lines at 128 KiB, which
+    /// a continuation's rendering can fill): `stack` holds only the values
+    /// before the cut, bottom first.
+    pub stack_truncated: bool,
 }
 
 /// The node's run of one execution.
@@ -79,6 +83,9 @@ pub struct Report {
     pub steps_compared: usize,
     pub our_steps: usize,
     pub node_steps: usize,
+    /// Steps whose node stack line was truncated, so only the values before
+    /// the cut were compared.
+    pub partial_stacks: usize,
     pub first_disagreement: Option<Disagreement>,
 }
 
@@ -91,11 +98,21 @@ impl Report {
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.first_disagreement {
-            None => write!(
-                f,
-                "agreement on all {} steps (tycho-vm {}, node {})",
-                self.steps_compared, self.our_steps, self.node_steps
-            ),
+            None => {
+                write!(
+                    f,
+                    "agreement on all {} steps (tycho-vm {}, node {})",
+                    self.steps_compared, self.our_steps, self.node_steps
+                )?;
+                if self.partial_stacks > 0 {
+                    write!(
+                        f,
+                        "; {} stacks compared only up to the node's truncated log line",
+                        self.partial_stacks
+                    )?;
+                }
+                Ok(())
+            }
             Some(d) => write!(
                 f,
                 "disagreement at step {} on {} ({}): tycho-vm `{}`, node `{}`",
@@ -167,15 +184,19 @@ pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
     for line in log.lines() {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("stack: [") {
-            let inner = rest.trim().trim_end_matches(']');
+            let rest = rest.trim();
+            let truncated = !rest.ends_with(']');
+            let mut items = split_stack(rest.trim_end_matches(']'));
+            if truncated {
+                // The last value is the one the cut went through.
+                items.pop();
+            }
             steps.push(NodeStep {
-                stack: split_stack(inner)
-                    .iter()
-                    .map(|t| normalize_node_token(t))
-                    .collect(),
+                stack: items.iter().map(|t| normalize_node_token(t)).collect(),
                 pos: None,
                 instruction: String::new(),
                 gas_after: None,
+                stack_truncated: truncated,
             });
         } else if let Some(rest) = line.strip_prefix("code cell hash: ") {
             let mut parts = rest.split_whitespace();
@@ -240,15 +261,27 @@ fn b64(cell: &Cell) -> String {
 
 /// Run `params` on the node's emulator.
 pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
+    let mut stack = params.initial_stack()?;
+    // The node emulator pushes the method id itself.
+    stack.pop();
+    let stack: Vec<serde_json::Value> = stack
+        .iter()
+        .map(|item| match item {
+            StackArg::Int(i) => serde_json::json!({"type": "int", "value": i.to_string()}),
+            StackArg::Cell(c) => serde_json::json!({"type": "cell", "boc64": b64(c)}),
+            StackArg::Slice(c) => serde_json::json!({"type": "slice", "boc64": b64(c)}),
+        })
+        .collect();
     let request = serde_json::json!({
         "codeBoc64": b64(&params.code),
         "dataBoc64": b64(&params.data),
         "methodId": params.method_id,
-        "args": params.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        "stack": stack,
         "gasLimit": params.gas_limit,
         "unixTime": params.unix_time,
         "balance": params.balance.to_string(),
         "addressHex": hex::encode(params.address),
+        "globalVersion": crate::execution::TVM_VERSION,
     });
     let out = run_helper("node-oracle.mjs", &[], request.to_string().as_bytes())?;
     let doc: serde_json::Value =
@@ -269,6 +302,7 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
         steps_compared: 0,
         our_steps: ours.len(),
         node_steps: node.steps.len(),
+        partial_stacks: 0,
         first_disagreement: None,
     };
     let gas_limit_left = |i: usize| -> Option<i64> {
@@ -289,7 +323,16 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
             instruction: n.instruction.clone(),
         };
         if let Some((hash, offset)) = &n.pos {
-            let mine = (o.pos.cell_hash().to_string().to_uppercase(), o.pos.bits);
+            // For an implicit JMPREF the node logs where the jump lands (the
+            // referenced cell, offset 0); tycho-vm is still at the end of
+            // the current cell's bits. The same step, located two ways.
+            let jump_target = (o.instruction == "implicit JMPREF")
+                .then(|| o.pos.cell.reference_cloned(o.pos.refs))
+                .flatten();
+            let mine = match jump_target {
+                Some(target) => (target.repr_hash().to_string().to_uppercase(), 0),
+                None => (o.pos.cell_hash().to_string().to_uppercase(), o.pos.bits),
+            };
             if mine != (hash.clone(), *offset) {
                 report.first_disagreement = Some(differ(
                     "position",
@@ -300,7 +343,13 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
             }
         }
         let stack: Vec<String> = o.stack.iter().map(normalize_ours).collect();
-        if stack != n.stack {
+        let comparable = if n.stack_truncated {
+            report.partial_stacks += 1;
+            stack.len() > n.stack.len() && stack[..n.stack.len()] == n.stack[..]
+        } else {
+            stack == n.stack
+        };
+        if !comparable {
             report.first_disagreement = Some(differ(
                 "stack",
                 format!("[ {} ]", stack.join(" ")),

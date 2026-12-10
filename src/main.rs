@@ -99,6 +99,14 @@ enum Commands {
     /// re-executes the TVM computation, and writes a CTFS trace bundle.
     Replay(ReplayArgs),
 
+    /// Check a Tolk program's execution against the TON node's own VM.
+    ///
+    /// Compiles the program, executes it on tycho-vm (the recorder's
+    /// capture path) and on the node's emulator from @ton/sandbox, and
+    /// compares the two step by step: code position, stack, gas, then step
+    /// count, exit code and gas used. Exits non-zero on any disagreement.
+    Check(CheckArgs),
+
     /// Print version information.
     Version,
 }
@@ -108,15 +116,8 @@ struct RecordArgs {
     /// Path to the Tolk source (.tolk) file.
     program: PathBuf,
 
-    /// The method to run: a get-method name or a method id. Defaults to
-    /// `main` (method id 0).
-    #[arg(long)]
-    method: Option<String>,
-
-    /// An integer argument for the method, in declaration order; repeat for
-    /// several (`--arg 20 --arg 3`).
-    #[arg(long = "arg", allow_negative_numbers = true)]
-    args: Vec<String>,
+    #[command(flatten)]
+    call: CallArgs,
 
     /// Directory where the trace files will be written.
     ///
@@ -125,6 +126,81 @@ struct RecordArgs {
     /// the flag is omitted.
     #[arg(short = 'o', long)]
     out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+struct CheckArgs {
+    /// Path to the Tolk source (.tolk) file.
+    program: PathBuf,
+
+    #[command(flatten)]
+    call: CallArgs,
+
+    /// Print every step of both runs (instruction, position, stack).
+    #[arg(long)]
+    steps: bool,
+}
+
+/// What to run: a method with integer arguments, or the contract's entry
+/// point with an inbound message.
+#[derive(Debug, clap::Args)]
+struct CallArgs {
+    /// The method to run: a get-method name or a method id. Defaults to
+    /// `main` (method id 0).
+    #[arg(long, conflicts_with_all = ["internal_message", "external_message"])]
+    method: Option<String>,
+
+    /// An integer argument for the method, in declaration order; repeat for
+    /// several (`--arg 20 --arg 3`).
+    #[arg(long = "arg", allow_negative_numbers = true,
+          conflicts_with_all = ["internal_message", "external_message"])]
+    args: Vec<String>,
+
+    /// Run the entry point for an internal message (`onInternalMessage`,
+    /// method 0) carrying `--msg-value` and `--msg-body-hex`.
+    #[arg(long, conflicts_with = "external_message")]
+    internal_message: bool,
+
+    /// Run the entry point for an external message (`onExternalMessage`,
+    /// method -1) carrying `--msg-body-hex`.
+    #[arg(long)]
+    external_message: bool,
+
+    /// The internal message's value in nanotons.
+    #[arg(long, default_value_t = 0, requires = "internal_message")]
+    msg_value: u128,
+
+    /// The message body, as hex bytes (`0000000100000007`).
+    #[arg(long, default_value = "")]
+    msg_body_hex: String,
+}
+
+impl CallArgs {
+    fn into_options(self) -> Result<codetracer_ton_recorder::recorder::RecordOptions> {
+        use codetracer_ton_recorder::{execution, recorder, tracer};
+        let inbound = if self.internal_message || self.external_message {
+            Some(execution::Inbound {
+                external: self.external_message,
+                value: self.msg_value,
+                body: execution::cell_from_hex(&self.msg_body_hex)?,
+            })
+        } else {
+            if !self.msg_body_hex.is_empty() {
+                eyre::bail!("--msg-body-hex needs --internal-message or --external-message");
+            }
+            None
+        };
+        Ok(recorder::RecordOptions {
+            method: self.method,
+            args: self
+                .args
+                .iter()
+                .map(|a| tracer::parse_int_arg(a))
+                .collect::<Result<_>>()?,
+            capture: true,
+            inbound,
+        })
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -214,6 +290,7 @@ fn main() -> Result<()> {
         Commands::Record(args) => record(args),
         Commands::TraceSandbox(args) => trace_sandbox(args),
         Commands::Replay(args) => replay(args),
+        Commands::Check(args) => check(args),
         Commands::Version => {
             println!("codetracer-ton-recorder {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -249,15 +326,7 @@ fn record(args: RecordArgs) -> Result<()> {
         .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
 
     // 3. Run the recorder (CTFS only)
-    let options = codetracer_ton_recorder::recorder::RecordOptions {
-        method: args.method,
-        args: args
-            .args
-            .iter()
-            .map(|a| codetracer_ton_recorder::tracer::parse_int_arg(a))
-            .collect::<Result<_>>()?,
-        capture: true,
-    };
+    let options = args.call.into_options()?;
     let outcome = codetracer_ton_recorder::recorder::record_with(&source_path, &out_dir, &options)?;
     eprintln!(
         "TVM exit code {}, {} VM steps, {} gas, {} source steps",
@@ -267,6 +336,51 @@ fn record(args: RecordArgs) -> Result<()> {
     eprintln!("Trace files written to {}", out_dir.display());
 
     Ok(())
+}
+
+/// Execute the `check` subcommand.
+fn check(args: CheckArgs) -> Result<()> {
+    use codetracer_ton_recorder::{compile, execution, oracle, recorder};
+    let compiled = compile::compile(&args.program)?;
+    let params = recorder::exec_params(&compiled, &args.call.into_options()?)?;
+    let mut observed = execution::CollectSteps::default();
+    let run = execution::execute(&params, &mut observed)?;
+    let node = oracle::run_on_node(&params)?;
+    let report = oracle::compare(&observed.steps, &run, &node);
+    if args.steps {
+        for i in 0..observed.steps.len().max(node.steps.len()) {
+            if let Some(ours) = observed.steps.get(i) {
+                let stack: Vec<String> = ours.stack.iter().map(oracle::normalize_ours).collect();
+                println!(
+                    "{i:>5} tycho {} @{}:{} gas {} [ {} ]",
+                    ours.instruction,
+                    &ours.pos.cell_hash().to_string()[..8],
+                    ours.pos.bits,
+                    ours.gas_remaining,
+                    stack.join(" ")
+                );
+            }
+            if let Some(n) = node.steps.get(i) {
+                let pos = n
+                    .pos
+                    .as_ref()
+                    .map(|(h, o)| format!("{}:{o}", &h[..8]))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{i:>5} node  {} @{pos} gas-after {:?} [ {} ]",
+                    n.instruction,
+                    n.gas_after,
+                    n.stack.join(" ")
+                );
+            }
+        }
+    }
+    println!("{report}");
+    if report.agrees() {
+        Ok(())
+    } else {
+        Err(eyre::eyre!("tycho-vm and the node's VM disagree"))
+    }
 }
 
 /// Execute the `replay` subcommand.

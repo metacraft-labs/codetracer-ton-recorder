@@ -1,38 +1,26 @@
-// Four-deep zero-argument call chain:
-//   main -> compute -> outer -> middle -> inner
-//
-// Every callee returns an int, and each level's body adds a fresh
-// constant so the recorder's call sequence and per-level arithmetic
-// can be pinned exactly.  Zero-argument calls are the well-behaved
-// case for the present-day Tolk parser (`parse_function_call` only
-// matches `name()` invocations) — this program is the "everything
-// works" baseline against which other programs in this suite document
-// recorder gaps.
+// Four-deep call chain with arguments threaded through every level:
+//   main -> outer -> middle -> inner
+// Each level adds its own amount, so every return value is distinct.
+// Recorded with: --arg 7 --arg 3
 
-fun inner(): int {
-    var a: int = 1;
-    var b: int = 2;
-    var c: int = a + b;
-    return c;
+fun inner(a: int, b: int): int {
+    var c = a * b;
+    return c + 1;
 }
 
-fun middle(): int {
-    var x: int = inner();
-    var y: int = x + 10;
-    return y;
+fun middle(x: int, y: int): int {
+    var r = inner(x, y);
+    var z = r + 10;
+    return z;
 }
 
-fun outer(): int {
-    var p: int = middle();
-    var q: int = p + 100;
-    return q;
+fun outer(seed: int, k: int): int {
+    var p = middle(seed, k);
+    var q = p + 100;
+    return q * k;
 }
 
-fun compute(): int {
-    var result: int = outer();
-    return result;
-}
-
-fun main(): int {
-    return compute();
+fun main(seed: int, k: int): int {
+    var result = outer(seed, k);
+    return result - seed;
 }

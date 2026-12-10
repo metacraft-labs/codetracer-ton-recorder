@@ -1,41 +1,35 @@
-// Exercises Tolk's method-receiver syntax: `fun (self T) name()` —
-// a Tolk-native idiom for attaching methods to a struct type so call
-// sites can write `bag.length()` instead of `length(bag)`.  This is
-// the canonical OO-flavoured surface that real Tolk contracts use
-// for collection types (vectors, maps, queues) and for any helper
-// that logically belongs to a particular struct.
-//
-// Pre-this-fixture the parser only recognised `fun NAME(params)`;
-// the receiver-bearing `fun (self Bag) length()` declaration was
-// either dropped or mis-parsed (the empty function name caused the
-// declaration to be skipped).  Spec-compliant recording: each
-// receiver-bearing helper registers under a qualified name
-// `Bag.length` / `Bag.head`; method calls `bag.length()` resolve via
-// the receiver's type to the qualified name and produce normal
-// Call/Return events with `self` bound to the caller's struct.
+// Exercises Tolk methods with receivers: `fun Bag.total(self)` reads a
+// struct, `fun Bag.add(mutate self, ...)` modifies it in place, a static
+// `fun Bag.create(...)` builds one, and `fun int.clampTo(self, ...)` is a
+// method on a primitive type. The struct contents come from the arguments.
+// Recorded with: --arg 7 --arg 3
 
 struct Bag {
     a: int;
     b: int;
-    c: int;
 }
 
-fun (self Bag) length(): int {
-    return 3;
+fun Bag.create(a: int, b: int): Bag {
+    return { a, b };
 }
 
-fun (self Bag) head(): int {
-    return self.a;
+fun Bag.total(self): int {
+    return self.a + self.b;
 }
 
-fun compute(): int {
-    var bag: Bag = Bag { a: 10, b: 20, c: 30 };
-    var n: int = bag.length();
-    var h: int = bag.head();
-    var total: int = n + h;
-    return total;
+fun Bag.add(mutate self, extra: int) {
+    self.a += extra;
+    self.b -= 1;
 }
 
-fun main(): int {
-    return compute();
+fun int.clampTo(self, limit: int): int {
+    return self > limit ? limit : self;
+}
+
+fun main(x: int, y: int): int {
+    var bag = Bag.create(x, y);
+    bag.add(x * y);
+    var sum = bag.total();
+    var clamped = sum.clampTo(25);
+    return clamped + bag.b;
 }
