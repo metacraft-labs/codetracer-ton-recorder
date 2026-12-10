@@ -231,6 +231,8 @@ pub struct RaisedException {
     /// The step that raised it.
     pub step: usize,
     pub code: i32,
+    /// Whether it ended the run (nothing caught it).
+    pub ended_run: bool,
 }
 
 /// The result of an execution.
@@ -244,6 +246,9 @@ pub struct Execution {
     /// The stack after the run, bottom first.
     pub final_stack: Vec<RcStackValue>,
     pub exceptions: Vec<RaisedException>,
+    /// The run ended normally but its c4/c5 could not be committed, so it
+    /// ended with a cell overflow instead.
+    pub commit_failed: bool,
     /// Persistent storage committed by the run, if any.
     pub committed_data: Option<Cell>,
 }
@@ -428,14 +433,19 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
             }
         };
         if let Some(code) = raised {
-            let ex = RaisedException { step: index, code };
+            let ex = RaisedException {
+                step: index,
+                code,
+                ended_run: res != 0,
+            };
             observer.on_exception(&ex);
             exceptions.push(ex);
         }
         index += 1;
     }
 
-    if res | 1 == -1 && !vm.try_commit() {
+    let commit_failed = res | 1 == -1 && !vm.try_commit();
+    if commit_failed {
         // As tycho-vm's own run loop does: a run whose c4/c5 cannot be
         // committed ends with a cell overflow and a stack of one zero.
         vm.stack = tycho_vm::SafeRc::new(tycho_vm::Stack {
@@ -450,6 +460,7 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
         steps: index,
         final_stack: vm.stack.items.clone(),
         exceptions,
+        commit_failed,
         committed_data: vm.committed_state.as_ref().map(|s| s.c4.clone()),
     })
 }

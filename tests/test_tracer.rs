@@ -145,19 +145,32 @@ const PINS: &[Pin] = &[
         never_step: &[],
         io: &[],
     },
+    // encode(42, 99): uint32 42, int16 99, bool false, then the 49 bits so
+    // far as uint8: 57 bits, x{0000002A006318C_}. decode gives
+    // (42 + 99) * 1000 + 49; each storeAndLoad writes its value as 32 bits
+    // and reads it back. Every c4 write and read is an io event, in order.
     Pin {
         file: "cell_ops_test.tolk",
-        flags: "--arg 42 --arg -5",
+        flags: "--arg 42 --arg 99",
         exit_code: 0,
-        source_steps: 36,
+        source_steps: 62,
         calls: &[
-            "main(counter=42, delta=-5) -> 47049",
-            "encode(counter=42, delta=-5) -> raw x{0000002AFFFB98C_} refs=0",
-            "decode(c=raw x{0000002AFFFB98C_} refs=0) -> 47049",
+            "main(counter=42, delta=99) -> 141190",
+            "encode(counter=42, delta=99) -> raw x{0000002A006318C_} refs=0",
+            "decode(c=raw x{0000002A006318C_} refs=0) -> 141049",
+            "storeAndLoad(value=42) -> 42",
+            "storeAndLoad(value=99) -> 99",
         ],
-        must_step: &["29", "30", "31", "32", "9", "10", "11", "12", "13", "14", "15", "19", "20", "21", "22", "23", "24", "25"],
+        must_step: &["36", "37", "38", "39", "40", "41", "9", "10", "11", "12", "13", "14", "15", "19", "20", "21", "22", "23", "24", "25", "30", "31", "32"],
         never_step: &[],
-        io: &[],
+        io: &[
+            "Write: setData x{0000002A006318C_} refs=0",
+            "Read: getData x{0000002A006318C_} refs=0",
+            "Write: setData x{0000002A} refs=0",
+            "Read: getData x{0000002A} refs=0",
+            "Write: setData x{00000063} refs=0",
+            "Read: getData x{00000063} refs=0",
+        ],
     },
     Pin {
         file: "contract_entrypoints_test.tolk",
@@ -170,7 +183,7 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["21", "22", "23", "24", "25", "10", "11", "12"],
         never_step: &["29", "30", "31", "32", "16", "17"],
-        io: &[],
+        io: &["Write: setData x{0000000F} refs=0"],
     },
     Pin {
         file: "contract_entrypoints_test.tolk",
@@ -183,7 +196,7 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["29", "30", "31", "32", "16", "17"],
         never_step: &["21", "22", "23", "24", "25", "10", "11", "12"],
-        io: &[],
+        io: &["Write: setData x{0000000C} refs=0"],
     },
     Pin {
         file: "control_flow_test.tolk",
@@ -349,7 +362,7 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["25", "26", "27", "28", "29", "30", "36", "10", "11"],
         never_step: &["31", "32", "34", "15", "16", "20", "21"],
-        io: &[],
+        io: &["Write: setData x{0100000096} refs=0"],
     },
     Pin {
         file: "multi_message_dispatch_test.tolk",
@@ -362,7 +375,7 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["25", "26", "27", "28", "29", "31", "32", "36", "15", "16"],
         never_step: &["30", "34", "10", "11", "20", "21"],
-        io: &[],
+        io: &["Write: setData x{02000000FA} refs=0"],
     },
     Pin {
         file: "multi_message_dispatch_test.tolk",
@@ -375,7 +388,7 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["25", "26", "27", "28", "29", "31", "34", "36", "20", "21"],
         never_step: &["30", "32", "10", "11", "15", "16"],
-        io: &[],
+        io: &["Write: setData x{030000015E} refs=0"],
     },
     Pin {
         file: "multiline_struct_test.tolk",
@@ -421,7 +434,14 @@ const PINS: &[Pin] = &[
         ],
         must_step: &["28", "29", "30", "31", "32", "21", "22", "23", "24", "13", "17"],
         never_step: &[],
-        io: &[],
+        // Storage is uint32 counter then uint64 owner: {7, 42} is
+        // x{00000007000000000000002A}, {14, 42} x{0000000E000000000000002A}.
+        io: &[
+            "Write: setData x{00000007000000000000002A} refs=0",
+            "Read: getData x{00000007000000000000002A} refs=0",
+            "Write: setData x{0000000E000000000000002A} refs=0",
+            "Read: getData x{0000000E000000000000002A} refs=0",
+        ],
     },
     Pin {
         file: "string_literals_test.tolk",
@@ -810,6 +830,132 @@ fixture_tests! {
 
 /// Loops: each loop variable's trail, iteration by iteration, as derived
 /// from the source.
+/// Restored from the Tolk M9 suite: storage writes and reads surface as
+/// `Write` / `Read` io events tagged `TonSetData` / `TonGetData`, and the
+/// value read back reaches the `loaded` variable. Here they come from the
+/// VM's own `POP c4` / `PUSH c4`, not from the source text.
+#[test]
+fn test_cell_ops_test_storage_io_events() {
+    let Some((doc, _)) = record(
+        "test_cell_ops_test_storage_io_events",
+        "cell_ops_test.tolk",
+        "--arg 42 --arg 99",
+    ) else {
+        return;
+    };
+    let counts = &doc["counts"];
+    assert!(
+        counts["io_events"].as_u64().unwrap_or(0) >= 2,
+        "expected >=2 io_events (setData + getData); counts={counts}"
+    );
+    let io: Vec<(String, String)> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap().to_string(),
+                e["metadata"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let write = ("Write".to_string(), "TonSetData".to_string());
+    let read = ("Read".to_string(), "TonGetData".to_string());
+    assert_eq!(
+        io,
+        vec![
+            write.clone(),
+            read.clone(),
+            write.clone(),
+            read.clone(),
+            write,
+            read
+        ]
+    );
+
+    // `loaded` holds what each storeAndLoad read back from storage.
+    assert_eq!(trail(&doc, "storeAndLoad", "loaded"), vec![42, 99]);
+}
+
+/// Restored from the Tolk M9 suite: the run's `throw` surfaces as an io
+/// event. Now only an exception that was raised appears: the caught
+/// `assert ... throw 7` and the uncaught `throw 13`, with their codes.
+#[test]
+fn test_error_paths_test_emits_throw_event() {
+    let Some((doc, _)) = record(
+        "test_error_paths_test_emits_throw_event",
+        "error_paths_test.tolk",
+        "--arg 7 --arg 7",
+    ) else {
+        return;
+    };
+    let counts = &doc["counts"];
+    assert!(
+        counts["io_events"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one io_event for the `throw`/`assert` path; counts={counts}"
+    );
+    let io: Vec<(String, String)> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap().to_string(),
+                e["text"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            (
+                "TraceLogEvent".to_string(),
+                "TVM exception 7 caught (step 20)".to_string()
+            ),
+            (
+                "Error".to_string(),
+                "TVM exception 13: the run ended with exit code 13".to_string()
+            ),
+        ]
+    );
+}
+
+/// Restored from the Tolk M9 suite: tensors, tuples and structs appear as
+/// `Tuple` / `Struct` values, not stringified, and the functions return
+/// what the source computes for (3, 5).
+#[test]
+fn test_tuples_structs_test_value_kinds_present() {
+    let Some((doc, _)) = record(
+        "test_tuples_structs_test_value_kinds_present",
+        "tuples_structs_test.tolk",
+        "--arg 3 --arg 5",
+    ) else {
+        return;
+    };
+    let mut kinds = std::collections::BTreeSet::new();
+    for ev in events(&doc) {
+        if ev["kind"] != "step" {
+            continue;
+        }
+        for v in ev["vars"].as_array().cloned().unwrap_or_default() {
+            if let Some(k) = v["value"]["kind"].as_str() {
+                kinds.insert(k.to_string());
+            }
+        }
+    }
+    for want in ["Int", "Tuple", "Struct"] {
+        assert!(
+            kinds.contains(want),
+            "expected {want} ValueRecord variant in tuples/structs trace; got {kinds:?}"
+        );
+    }
+    let returns: Vec<i64> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] != "<toplevel>")
+        .map(|e| e["return_value"]["i"].as_i64().expect("Int.i"))
+        .collect();
+    // sumPair 3 + 5, sumTuple 3 * (5 + 8), distanceSq 9 + 25, then main.
+    assert_eq!(returns, vec![8, 39, 34, 81]);
+}
+
 #[test]
 fn test_control_flow_test_loops_and_branches_executed() {
     for doc in check_file(

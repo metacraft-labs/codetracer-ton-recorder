@@ -558,3 +558,49 @@ fn test_each_instantiation_of_a_generic_struct_has_its_own_field_types() {
         vec![field("Bool", "true"), field("Int", "5")]
     );
 }
+
+/// A run that catches an exception and then cannot commit its storage (a
+/// cell deeper than the 512 levels storage may have) ends with exit code 8.
+/// The caught exception keeps its event; the end of the run is reported as
+/// the failed commit, not as the exception.
+#[test]
+fn test_a_caught_exception_is_kept_when_the_commit_fails() {
+    let test = "test_a_caught_exception_is_kept_when_the_commit_fails";
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("deep.tolk");
+    std::fs::write(
+        &program,
+        "fun nest(depth: int): cell {\n    var c = beginCell().endCell();\n    \
+         repeat (depth) {\n        c = beginCell().storeRef(c).endCell();\n    }\n    \
+         return c;\n}\n\nfun main(depth: int): int {\n    var recovered = 0;\n    \
+         try {\n        throw 42;\n    } catch (code) {\n        recovered = code;\n    }\n    \
+         contract.setData(nest(depth));\n    return recovered;\n}\n",
+    )
+    .unwrap();
+    let Some((doc, outcome)) = record_and_print(test, &program, &args(&[600])) else {
+        return;
+    };
+    assert_eq!(outcome.exit_code, 8);
+    let io: Vec<(String, String)> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap().to_string(),
+                e["text"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let at = |k: &str, t: &str| (k.to_string(), t.to_string());
+    assert_eq!(
+        io,
+        vec![
+            at("TraceLogEvent", "TVM exception 42 caught (step 15)"),
+            at("Write", "setData x{} refs=1"),
+            at(
+                "Error",
+                "the run's storage could not be committed: it ended with exit code 8"
+            ),
+        ]
+    );
+}

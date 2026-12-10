@@ -38,7 +38,7 @@ use tycho_types::cell::{CellBuilder, HashBytes};
 
 use crate::debug_info::{DebugInfo, Mark, MarkPositions, SrcRange};
 use crate::execution::{CodePos, Execution, RaisedException, VmStep};
-use crate::values::{self, Shown};
+use crate::values::{self, raw_stack_value, Shown};
 
 /// Maps a VM code position to the continuation the compiler's marks are
 /// keyed by, and the offset inside it.
@@ -178,13 +178,11 @@ impl<'a> TraceBuilder<'a> {
         exceptions: &[RaisedException],
         run: &Execution,
     ) -> TraceSummary {
-        let uncaught = (run.exit_code != 0 && run.exit_code != 1)
-            .then(|| exceptions.last())
-            .flatten();
-        for step in steps {
+        for (i, step) in steps.iter().enumerate() {
             self.on_step(step);
+            self.storage_event(step, steps.get(i + 1), run);
             for ex in exceptions.iter().filter(|e| e.step == step.index) {
-                if Some(ex) != uncaught {
+                if !ex.ended_run {
                     self.writer.register_special_event(
                         EventLogKind::TraceLogEvent,
                         "tvm_exception_caught",
@@ -193,7 +191,16 @@ impl<'a> TraceBuilder<'a> {
                 }
             }
         }
-        if !steps.is_empty() && run.exit_code != 0 && run.exit_code != 1 {
+        if !steps.is_empty() && run.commit_failed {
+            self.writer.register_special_event(
+                EventLogKind::Error,
+                "tvm_commit_failed",
+                &format!(
+                    "the run's storage could not be committed: it ended with exit code {}",
+                    run.exit_code
+                ),
+            );
+        } else if !steps.is_empty() && run.exit_code != 0 && run.exit_code != 1 {
             self.writer.register_special_event(
                 EventLogKind::Error,
                 "tvm_exception",
@@ -210,6 +217,30 @@ impl<'a> TraceBuilder<'a> {
             }
         }
         self.summary
+    }
+
+    /// A write or read of the contract's storage (`c4`), as the VM does it:
+    /// `POP c4` writes the cell on top of the stack, `PUSH c4` reads it onto
+    /// the stack (seen at the next step, or in the final stack).
+    fn storage_event(&mut self, step: &VmStep, next: Option<&VmStep>, run: &Execution) {
+        let (kind, tag, verb, cell) = match step.instruction.as_str() {
+            "POP c4" => (
+                EventLogKind::Write,
+                "TonSetData",
+                "setData",
+                step.stack.last(),
+            ),
+            "PUSH c4" => (
+                EventLogKind::Read,
+                "TonGetData",
+                "getData",
+                next.map_or(run.final_stack.last(), |n| n.stack.last()),
+            ),
+            _ => return,
+        };
+        let shown = cell.map_or_else(|| "<nothing>".to_string(), raw_stack_value);
+        self.writer
+            .register_special_event(kind, tag, &format!("{verb} {shown}"));
     }
 
     /// A value that is not there, and why: shown as such rather than as a
