@@ -19,6 +19,11 @@
 //     lines (open paren alone, each element on its own line, close
 //     paren alone).  Recorder must surface `t` as
 //     `ValueRecord::Tuple { elements: [Int(11), Int(22), Int(33)] }`.
+//   * `make_pair()` splits a tuple of two long variable names across
+//     lines.  `p` and `pair` hold the same values as the single-line
+//     `Point { x: 3, y: 4 }` and `(10, 20)` in
+//     `tuples_structs_test.tolk`, so the two recordings can be compared
+//     value for value.
 
 struct Point {
     x: int;
@@ -47,10 +52,22 @@ fun make_triple(): int {
     return total;
 }
 
+fun make_pair(): int {
+    var very_long_first_value: int = 10;
+    var very_long_second_value: int = 20;
+    var pair: (int, int) = (
+        very_long_first_value,
+        very_long_second_value
+    );
+    var pair_sum: int = pair.0 + pair.1;
+    return pair_sum;
+}
+
 fun compute(): int {
     var pt: int = make_point();
     var tr: int = make_triple();
-    var grand: int = pt + tr;
+    var pr: int = make_pair();
+    var grand: int = pt + tr + pr;
     return grand;
 }
 

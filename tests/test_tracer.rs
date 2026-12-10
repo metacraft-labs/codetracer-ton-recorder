@@ -2215,13 +2215,20 @@ fn test_multiline_struct_test_via_ct_print_full() {
         functions,
         // `<toplevel>` is the call tree's root, registered by the
         // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec!["<toplevel>", "main", "compute", "make_point", "make_triple"],
+        vec![
+            "<toplevel>",
+            "main",
+            "compute",
+            "make_point",
+            "make_triple",
+            "make_pair"
+        ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(15), "steps; counts={counts}");
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(21), "steps; counts={counts}");
+    // 4 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2229,8 +2236,8 @@ fn test_multiline_struct_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 15 steps + 4 call_entry + 4 call_exit = 23 events.
-    assert_eq!(events.len(), 23, "events.len()");
+    // 21 steps + 5 call_entry + 5 call_exit = 31 events.
+    assert_eq!(events.len(), 31, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2240,6 +2247,7 @@ fn test_multiline_struct_test_via_ct_print_full() {
             "compute".to_string(),
             "make_point".to_string(),
             "make_triple".to_string(),
+            "make_pair".to_string(),
         ],
     );
     assert_eq!(
@@ -2247,6 +2255,7 @@ fn test_multiline_struct_test_via_ct_print_full() {
         vec![
             "make_point".to_string(),
             "make_triple".to_string(),
+            "make_pair".to_string(),
             "compute".to_string(),
             "<toplevel>".to_string(),
         ],
@@ -2288,8 +2297,15 @@ fn test_multiline_struct_test_via_ct_print_full() {
             ("second".into(), "Int".into()),
             ("third".into(), "Int".into()),
             ("total".into(), "Int".into()),
-            // back in compute: tr = make_triple(); grand = pt + tr.
+            // back in compute: tr = make_triple().
             ("tr".into(), "Int".into()),
+            // make_pair: multi-line tuple of two variables.
+            ("very_long_first_value".into(), "Int".into()),
+            ("very_long_second_value".into(), "Int".into()),
+            ("pair".into(), "Tuple".into()),
+            ("pair_sum".into(), "Int".into()),
+            // back in compute: pr = make_pair(); grand = pt + tr + pr.
+            ("pr".into(), "Int".into()),
             ("grand".into(), "Int".into()),
         ],
     );
@@ -2318,9 +2334,29 @@ fn test_multiline_struct_test_via_ct_print_full() {
     assert_eq!(elements[2]["kind"].as_str(), Some("Int"));
     assert_eq!(elements[2]["i"].as_i64(), Some(33));
 
+    // ----- Identical to the single-line literals ----------------------
+    // `tuples_structs_test.tolk` writes the same two values on one line:
+    // `Point { x: 3, y: 4 }` and `(10, 20)`.  Each multi-line value must
+    // decode to the same record, kinds, payloads and type names alike
+    // (type ids are compared by the name they point at, because the two
+    // recordings number their type tables independently).
+    let Some((flat, _)) = record_and_dump_full(
+        "test_multiline_struct_test_via_ct_print_full",
+        "tuples_structs_test.tolk",
+    ) else {
+        return;
+    };
+    for (name, kind) in [("p", "Struct"), ("pair", "Tuple")] {
+        assert_eq!(
+            named_types(&doc, &find_var_value(&doc, name, kind)),
+            named_types(&flat, &find_var_value(&flat, name, kind)),
+            "multi-line `{name}` differs from the single-line literal"
+        );
+    }
+
     // ----- Return values ----------------------------------------------
     // make_point -> 25 (3*3 + 4*4); make_triple -> 66 (11+22+33);
-    // compute -> 91 (25+66).
+    // make_pair -> 30 (10+20); compute -> 121 (25+66+30).
     let return_values: Vec<(String, i64)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
@@ -2337,7 +2373,8 @@ fn test_multiline_struct_test_via_ct_print_full() {
         vec![
             ("make_point".into(), 25),
             ("make_triple".into(), 66),
-            ("compute".into(), 91),
+            ("make_pair".into(), 30),
+            ("compute".into(), 121),
         ],
     );
 }
@@ -4358,6 +4395,477 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
             ("handle_query".into(), 303),
             ("onInternalMessage".into(), 303),
         ],
+    );
+}
+
+// ===========================================================================
+// Construct-coverage assertions
+// ===========================================================================
+//
+// One focused test per construct property.  Each records its fixture
+// through `record_and_dump_full`, so a missing ct-print fails the test
+// when CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 instead of passing it
+// as a skip, and asserts the one property its name states.  Expected
+// values are computed independently of the recorder wherever the
+// fixture allows it (the bitwise results are Rust's own operators), and
+// frame membership is read from the decoded call tree rather than from
+// event positions.
+
+/// Every event of `kind` (`step`, `call_entry`, `call_exit`, `io`), in
+/// emission order.
+fn events_of_kind<'a>(doc: &'a serde_json::Value, kind: &str) -> Vec<&'a serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .collect()
+}
+
+/// The `call_entry` events of `function`, in emission order.
+fn call_entries_of<'a>(doc: &'a serde_json::Value, function: &str) -> Vec<&'a serde_json::Value> {
+    events_of_kind(doc, "call_entry")
+        .into_iter()
+        .filter(|e| e["function"] == function)
+        .collect()
+}
+
+/// The `call_exit` that closes `entry` (matched by `call_key`).
+fn call_exit_of<'a>(
+    doc: &'a serde_json::Value,
+    entry: &serde_json::Value,
+) -> &'a serde_json::Value {
+    let key = &entry["call_key"];
+    let exits: Vec<_> = events_of_kind(doc, "call_exit")
+        .into_iter()
+        .filter(|e| &e["call_key"] == key)
+        .collect();
+    assert_eq!(exits.len(), 1, "exactly one call_exit for call_key {key}");
+    exits[0]
+}
+
+/// The steps executed directly in the frame `entry` opened: inside its
+/// `[entry_step, exit_step]` range and at its depth, so the steps of
+/// its callees (one level deeper) are left out.
+fn frame_steps<'a>(
+    doc: &'a serde_json::Value,
+    entry: &serde_json::Value,
+) -> Vec<&'a serde_json::Value> {
+    let first = entry["entry_step"].as_i64().expect("entry_step");
+    let last = entry["exit_step"].as_i64().expect("exit_step");
+    let depth = entry["depth"].as_i64().expect("depth");
+    events_of_kind(doc, "step")
+        .into_iter()
+        .filter(|s| {
+            let idx = s["step_index"].as_i64().expect("step_index");
+            idx >= first && idx <= last && s["depth"].as_i64() == Some(depth)
+        })
+        .collect()
+}
+
+/// The source lines of `steps`, in order.
+fn step_lines(steps: &[&serde_json::Value]) -> Vec<i64> {
+    steps
+        .iter()
+        .map(|s| s["line"].as_i64().expect("step line"))
+        .collect()
+}
+
+/// The value of variable `name` on `step`, when the step carries it.
+fn step_var<'a>(step: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    step["vars"]
+        .as_array()?
+        .iter()
+        .find(|v| v["varname"] == name)
+        .map(|v| &v["value"])
+}
+
+/// The name in the trace's type table that `value.type_id` points at.
+fn type_name_of(doc: &serde_json::Value, value: &serde_json::Value) -> String {
+    let id = value["type_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("value has no type_id: {value}"));
+    doc["types"][id as usize]
+        .as_str()
+        .unwrap_or_else(|| panic!("type_id {id} is not in the type table {}", doc["types"]))
+        .to_string()
+}
+
+/// `value` with every `type_id` replaced by the name it points at, so
+/// values taken from two recordings (whose type tables are numbered
+/// independently) compare structurally.
+fn named_types(doc: &serde_json::Value, value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, field) in map {
+                if key == "type_id" {
+                    out.insert(
+                        "type".to_string(),
+                        serde_json::Value::String(type_name_of(doc, value)),
+                    );
+                } else {
+                    out.insert(key.clone(), named_types(doc, field));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|v| named_types(doc, v)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// The integer payloads of a `Struct` value's fields, in order.
+fn struct_ints(value: &serde_json::Value) -> Vec<i64> {
+    value["field_values"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a Struct, got {value}"))
+        .iter()
+        .map(|f| {
+            assert_eq!(f["kind"], "Int", "struct field {f}");
+            f["i"].as_i64().expect("Int.i")
+        })
+        .collect()
+}
+
+/// `fun (self Bag) length()` / `head()`: each `bag.<method>()` call opens
+/// a frame under the method-qualified name `Bag.<method>`, and the
+/// receiver is bound to `self` both in the call's argument list and at
+/// the method's first step.
+#[test]
+fn test_method_receivers_test_self_bound() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_method_receivers_test_self_bound",
+        "method_receivers_test.tolk",
+    ) else {
+        return;
+    };
+
+    // The receiver the fixture builds: `Bag { a: 10, b: 20, c: 30 }`.
+    let bag = find_var_value(&doc, "bag", "Struct");
+    assert_eq!(type_name_of(&doc, &bag), "Bag");
+    assert_eq!(struct_ints(&bag), vec![10, 20, 30]);
+
+    // The methods are entered under their qualified names, in source order.
+    let program_calls: Vec<String> = observed_call_sequence(&doc)
+        .into_iter()
+        .filter(|name| name != "<toplevel>")
+        .collect();
+    assert_eq!(program_calls, vec!["compute", "Bag.length", "Bag.head"]);
+
+    for (method, want_return) in [("Bag.length", 3), ("Bag.head", 10)] {
+        let entries = call_entries_of(&doc, method);
+        assert_eq!(entries.len(), 1, "{method} is called once");
+        let entry = entries[0];
+
+        // `self` is the only argument and it is the receiver itself.
+        let args = entry["args"].as_array().expect("call_entry args");
+        assert_eq!(args.len(), 1, "{method} args: {args:?}");
+        assert_eq!(args[0]["varname"], "self", "{method} args: {args:?}");
+        assert_eq!(
+            args[0]["value"], bag,
+            "{method}: `self` must be the receiver"
+        );
+
+        // ... and it is bound at the method's first step.
+        let steps = frame_steps(&doc, entry);
+        let first = steps
+            .first()
+            .unwrap_or_else(|| panic!("{method} has no step"));
+        assert_eq!(
+            step_var(first, "self"),
+            Some(&bag),
+            "{method}: `self` at its first step {first}"
+        );
+
+        let ret = &call_exit_of(&doc, entry)["return_value"];
+        assert_eq!(ret["kind"], "Int", "{method} return {ret}");
+        assert_eq!(ret["i"].as_i64(), Some(want_return), "{method} return");
+    }
+}
+
+/// `import "imports_helpers.tolk";`: the steps of the imported helpers
+/// (`double`, `pair_sum`) carry the helper file's path and its own line
+/// numbers; every other step carries the entry file's path.
+#[test]
+fn test_imports_test_cross_file_paths() {
+    let Some((doc, entry_path)) =
+        record_and_dump_full("test_imports_test_cross_file_paths", "imports_test.tolk")
+    else {
+        return;
+    };
+    let helper_path = test_programs_dir().join("imports_helpers.tolk");
+
+    // Both files are interned, the entry file first.
+    let paths: Vec<PathBuf> = doc["paths"]
+        .as_array()
+        .expect("paths array")
+        .iter()
+        .map(|p| PathBuf::from(p.as_str().expect("path str")))
+        .collect();
+    assert_eq!(paths, vec![entry_path.clone(), helper_path.clone()]);
+
+    let mut helper_steps = Vec::new();
+    for step in events_of_kind(&doc, "step") {
+        let function = step["function"].as_str().expect("step function");
+        let path = PathBuf::from(step["path"].as_str().expect("step path"));
+        // The interned path the step points at is the path it reports.
+        let path_id = step["path_id"].as_u64().expect("path_id") as usize;
+        assert_eq!(paths[path_id], path, "path_id of {step}");
+
+        let want = if matches!(function, "double" | "pair_sum") {
+            &helper_path
+        } else {
+            &entry_path
+        };
+        assert_eq!(
+            &path, want,
+            "step of `{function}` is in the wrong file: {step}"
+        );
+        if want == &helper_path {
+            helper_steps.push((function.to_string(), step["line"].as_i64().expect("line")));
+        }
+    }
+    // The helper steps sit on the helper file's own lines: `double`'s body
+    // is lines 15-16 and `pair_sum`'s lines 20-21 of imports_helpers.tolk.
+    assert_eq!(
+        helper_steps,
+        vec![
+            ("double".to_string(), 15),
+            ("double".to_string(), 16),
+            ("pair_sum".to_string(), 20),
+            ("pair_sum".to_string(), 21),
+        ]
+    );
+}
+
+/// `type Coins = int;` / `type Workchain = int;` and `<expr> as <T>`: a
+/// binding declared with an alias keeps the underlying `Int` value and
+/// type, the alias registers no type of its own, and a line holding an
+/// `as` cast is stepped once, like any other binding.
+#[test]
+fn test_type_aliases_casting_test_alias_preserves_kind() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_type_aliases_casting_test_alias_preserves_kind",
+        "type_aliases_casting_test.tolk",
+    ) else {
+        return;
+    };
+
+    // wc = 0 as Workchain; balance = 100 as Coins; fee = 5 as Coins;
+    // net = balance - fee.
+    for (name, want) in [("wc", 0), ("balance", 100), ("fee", 5), ("net", 95)] {
+        let value = find_var_value(&doc, name, "Int");
+        assert_eq!(value["i"].as_i64(), Some(want), "`{name}`");
+        assert_eq!(
+            type_name_of(&doc, &value),
+            "int",
+            "`{name}` is declared with an alias of int"
+        );
+    }
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types array")
+        .iter()
+        .filter_map(|t| t.as_str())
+        .collect();
+    assert!(
+        !types.contains(&"Coins") && !types.contains(&"Workchain"),
+        "an alias must not register a type of its own: {types:?}"
+    );
+
+    // One step per executed source line: lines 38 (`0 as Workchain`),
+    // 31 (`msg_value as Coins`) and 32 (`5 as Coins`) are stepped once.
+    let route = call_entries_of(&doc, "route");
+    assert_eq!(route.len(), 1);
+    assert_eq!(
+        step_lines(&frame_steps(&doc, route[0])),
+        vec![38, 39, 40, 41]
+    );
+    let pay = call_entries_of(&doc, "pay");
+    assert_eq!(pay.len(), 1);
+    assert_eq!(step_lines(&frame_steps(&doc, pay[0])), vec![31, 32, 33, 34]);
+}
+
+/// `& | ^ ~ << >>`: each result lands as an `Int` of type `int` on the step
+/// of the line that assigns it, with the value Rust's own operators give
+/// for the fixture's operands (a = 240, b = 15).
+#[test]
+fn test_bitwise_ops_test_results_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_bitwise_ops_test_results_recorded",
+        "bitwise_ops_test.tolk",
+    ) else {
+        return;
+    };
+
+    let a: i64 = 240;
+    let b: i64 = 15;
+    let c = a & b;
+    let d = a | b;
+    let e = a ^ b;
+    let f = !a;
+    let g = a << 4;
+    let h = a >> 2;
+    let combined = (c | d) ^ (e & f);
+    let expected = [
+        (17, "c", c),
+        (18, "d", d),
+        (19, "e", e),
+        (20, "f", f),
+        (21, "g", g),
+        (22, "h", h),
+        (23, "combined", combined),
+    ];
+
+    let entries = call_entries_of(&doc, "bitwise");
+    assert_eq!(entries.len(), 1);
+    let steps = frame_steps(&doc, entries[0]);
+    for (line, name, want) in expected {
+        let on_line: Vec<_> = steps.iter().filter(|s| s["line"] == line).collect();
+        assert_eq!(on_line.len(), 1, "line {line} is stepped once");
+        let value = step_var(on_line[0], name)
+            .unwrap_or_else(|| panic!("`{name}` is not recorded on line {line}: {}", on_line[0]));
+        assert_eq!(value["kind"], "Int", "`{name}` = {value}");
+        assert_eq!(value["i"].as_i64(), Some(want), "`{name}` on line {line}");
+        assert_eq!(type_name_of(&doc, value), "int", "`{name}`");
+    }
+
+    let ret = &call_exit_of(&doc, entries[0])["return_value"];
+    assert_eq!(
+        ret["i"].as_i64(),
+        Some(combined),
+        "bitwise() returns `combined`"
+    );
+}
+
+/// `"abc"` (text) and `0x"abcd"` (hex) literals are told apart by the
+/// recorded value itself: each registers its own type and renders its own
+/// payload, at the binding and after the value is returned to the caller.
+#[test]
+fn test_string_literals_test_literal_forms() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_string_literals_test_literal_forms",
+        "string_literals_test.tolk",
+    ) else {
+        return;
+    };
+
+    let literal_in = |function: &str| -> serde_json::Value {
+        let entries = call_entries_of(&doc, function);
+        assert_eq!(entries.len(), 1, "{function} is called once");
+        let steps = frame_steps(&doc, entries[0]);
+        step_var(steps[0], "s")
+            .unwrap_or_else(|| panic!("`s` is not bound at {function}'s first step"))
+            .clone()
+    };
+    let text = literal_in("build_text_slice");
+    let hex = literal_in("build_hex_slice");
+
+    assert_eq!(text["kind"], "Raw", "text literal {text}");
+    assert_eq!(hex["kind"], "Raw", "hex literal {hex}");
+    assert_eq!(text["r"], "Slice<text> \"abc\"");
+    assert_eq!(hex["r"], "Slice<hex> 0x\"abcd\"");
+    assert_eq!(type_name_of(&doc, &text), "TolkSliceText");
+    assert_eq!(type_name_of(&doc, &hex), "TolkSliceHex");
+    assert_ne!(
+        text["type_id"], hex["type_id"],
+        "the two forms share a type"
+    );
+
+    // The caller receives each literal unchanged.
+    assert_eq!(find_var_value(&doc, "t", "Raw"), text);
+    assert_eq!(find_var_value(&doc, "h", "Raw"), hex);
+}
+
+/// `coin` and `address`: a `coin` value is an `Int` whose type is `coin`,
+/// not `int`, and an `address` is a `Struct` of type `TolkAddress` holding
+/// the workchain and the hash.
+#[test]
+fn test_address_coins_test_typed_value_kinds() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_address_coins_test_typed_value_kinds",
+        "address_coins_test.tolk",
+    ) else {
+        return;
+    };
+
+    // `handle_message(myBalance: coin, msgValue: coin, ...)` receives the
+    // two coin amounts the recorder synthesises for the entry point (1 TON
+    // each, in nanoton).
+    let entries = call_entries_of(&doc, "handle_message");
+    assert_eq!(entries.len(), 1);
+    let args = entries[0]["args"].as_array().expect("args");
+    for name in ["myBalance", "msgValue"] {
+        let arg = args
+            .iter()
+            .find(|a| a["varname"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` argument in {args:?}"));
+        let value = &arg["value"];
+        assert_eq!(value["kind"], "Int", "`{name}` = {value}");
+        assert_eq!(value["i"].as_i64(), Some(1_000_000_000), "`{name}`");
+        assert_eq!(
+            type_name_of(&doc, value),
+            "coin",
+            "`{name}` keeps its coin type"
+        );
+    }
+
+    // `var sender: address = sender_slice.loadAddress();` (workchain 0,
+    // hash 0xCAFE from the message cell).
+    let sender = find_var_value(&doc, "sender", "Struct");
+    assert_eq!(type_name_of(&doc, &sender), "TolkAddress");
+    assert_eq!(struct_ints(&sender), vec![0, 0xCAFE], "[workchain, hash]");
+
+    // The sum of the two coins, bound to an `int`, is a plain int.
+    let combined = find_var_value(&doc, "combined", "Int");
+    assert_eq!(combined["i"].as_i64(), Some(2_000_000_000));
+    assert_eq!(type_name_of(&doc, &combined), "int");
+}
+
+/// `match (status) { Pending => ...; Active(n) => ...; Failed(reason) =>
+/// ...; }`: the arm that runs is the one whose constructor matches the
+/// scrutinee.  A lexical fallback would run the last arm (`Failed`, line
+/// 40) for every scrutinee; here each of the three `classify` calls steps
+/// exactly one arm line, its own.
+#[test]
+fn test_match_test_lexical_fallback_pin() {
+    let Some((doc, _)) =
+        record_and_dump_full("test_match_test_lexical_fallback_pin", "match_test.tolk")
+    else {
+        return;
+    };
+
+    let classify = call_entries_of(&doc, "classify");
+    assert_eq!(classify.len(), 3, "classify is called once per constructor");
+    let arm_lines = [38, 39, 40];
+    let mut ran = Vec::new();
+    for entry in &classify {
+        let args = entry["args"].as_array().expect("args");
+        assert_eq!(args.len(), 1);
+        let scrutinee = &args[0]["value"];
+        assert_eq!(scrutinee["kind"], "Variant", "status = {scrutinee}");
+        let arms: Vec<i64> = step_lines(&frame_steps(&doc, entry))
+            .into_iter()
+            .filter(|line| arm_lines.contains(line))
+            .collect();
+        ran.push((
+            scrutinee["discriminator"]
+                .as_str()
+                .expect("discriminator")
+                .to_string(),
+            arms,
+        ));
+    }
+    assert_eq!(
+        ran,
+        vec![
+            ("Pending".to_string(), vec![38]),
+            ("Active".to_string(), vec![39]),
+            ("Failed".to_string(), vec![40]),
+        ]
     );
 }
 
