@@ -160,13 +160,15 @@ pub fn width(debug: &DebugInfo, idx: usize) -> Option<usize> {
     Some(match t["kind"].as_str()? {
         "void" => 0,
         "StructRef" => {
-            let s = debug.structs.get(t["struct_name"].as_str()?)?;
+            let (_, fields) = debug.struct_fields(idx)?;
             let mut n = 0;
-            for (_, f) in &s.fields {
+            for (_, f) in &fields {
                 n += width(debug, *f)?;
             }
             n
         }
+        // An unresolved type parameter: its width is not known.
+        "genericT" => return None,
         "AliasRef" => width(debug, *debug.aliases.get(t["alias_name"].as_str()?)?)?,
         "tensor" => {
             let mut n = 0;
@@ -224,12 +226,12 @@ pub fn decode(debug: &DebugInfo, idx: usize, items: &[RcStackValue]) -> Shown {
             None => untyped(ty, items),
         },
         "StructRef" => {
-            let Some(s) = t["struct_name"].as_str().and_then(|n| debug.structs.get(n)) else {
+            let Some((_, struct_fields)) = debug.struct_fields(idx) else {
                 return untyped(ty, items);
             };
             let mut fields = Vec::new();
             let mut at = 0;
-            for (name, f) in &s.fields {
+            for (name, f) in &struct_fields {
                 let w = width(debug, *f).unwrap_or(0);
                 fields.push((name.clone(), decode(debug, *f, &items[at..at + w])));
                 at += w;
@@ -319,8 +321,10 @@ pub fn decode(debug: &DebugInfo, idx: usize, items: &[RcStackValue]) -> Shown {
             let Ok(mut slice) = cell.as_slice() else {
                 return untyped(ty, items);
             };
+            // Shown as the `T` it holds, labelled with the variable's own
+            // type (`Cell<T>`).
             match load(debug, inner, &mut slice) {
-                Some(v) if slice.is_data_empty() && slice.is_refs_empty() => v,
+                Some(v) if slice.is_data_empty() && slice.is_refs_empty() => renamed(v, ty),
                 _ => untyped(ty, items),
             }
         }
@@ -457,15 +461,14 @@ fn load(debug: &DebugInfo, idx: usize, s: &mut CellSlice<'_>) -> Option<Shown> {
             v
         }
         "StructRef" => {
-            let name = t["struct_name"].as_str()?;
-            let s_info = debug.structs.get(name)?;
+            let (s_info, struct_fields) = debug.struct_fields(idx)?;
             if let Some((num, len)) = s_info.prefix {
                 if len > 64 || s.load_uint(len).ok()? != num {
                     return None;
                 }
             }
             let mut fields = Vec::new();
-            for (fname, f) in &s_info.fields {
+            for (fname, f) in &struct_fields {
                 fields.push((fname.clone(), load(debug, *f, s)?));
             }
             Shown::Struct { ty, fields }

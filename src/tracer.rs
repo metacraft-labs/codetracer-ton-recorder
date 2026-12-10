@@ -48,7 +48,11 @@ use crate::values::{self, Shown};
 /// not the start; the marks are keyed by the hash of the cell made of exactly
 /// that range. For each (cell, end) the resolver hashes every candidate start
 /// once and keeps those that are mark keys; a position then belongs to the
-/// nearest key starting at or before it.
+/// earliest key starting at or before it. A later key with the same end is
+/// a suffix of that continuation whose code happens to equal another
+/// continuation's (a function whose whole body is `ADD` matches the `ADD`
+/// that ends a different function): same hash, so same key, but the code
+/// executing is the enclosing continuation's.
 #[derive(Default)]
 pub struct ContinuationResolver {
     starts: HashMap<ContinuationEnd, Vec<KeyedStart>>,
@@ -91,10 +95,18 @@ impl ContinuationResolver {
         starts
             .iter()
             .filter(|(s, rs, _)| *s <= pos.bits && *rs <= pos.refs)
-            .max_by_key(|(s, rs, _)| (*s, *rs))
+            .min_by_key(|(s, rs, _)| (*s, *rs))
             .map(|(s, _, h)| (*h, pos.bits - s))
     }
 }
+
+/// Why a call that a TVM exception unwound has no return value.
+const UNWOUND: &str = "no return value: a TVM exception unwound this call";
+/// Why a returned value cannot be shown: the compiler's stack layout at the
+/// return does not place the slots its return mark names (an inlined call
+/// whose result went straight into the caller's variables).
+const NOT_PLACED: &str =
+    "return value not shown: the compiler's marks do not place it on the stack";
 
 struct Binding {
     name: String,
@@ -181,10 +193,20 @@ impl<'a> TraceBuilder<'a> {
         }
         while let Some(frame) = self.frames.pop() {
             if frame.registered {
-                self.writer.register_return(NONE_VALUE);
+                let value = self.no_value(UNWOUND);
+                self.writer.register_return(value);
             }
         }
         self.summary
+    }
+
+    /// A value that is not there, and why: shown as such rather than as a
+    /// value the function did not return.
+    fn no_value(&mut self, why: &str) -> ValueRecord {
+        ValueRecord::Error {
+            msg: why.to_string(),
+            type_id: self.type_id(TypeKind::Error, "<no value>"),
+        }
     }
 
     fn on_step(&mut self, step: &VmStep) {
@@ -221,6 +243,7 @@ impl<'a> TraceBuilder<'a> {
                 Mark::EnterFun {
                     f_idx,
                     is_builtin,
+                    is_inlined,
                     range,
                     ..
                 } => {
@@ -228,7 +251,10 @@ impl<'a> TraceBuilder<'a> {
                     // The compiler marks a statement's location after its
                     // expression is evaluated, so the call itself is named
                     // only here: step its line in the caller before entering.
-                    if let Some(range) = range {
+                    // (A call that is not inlined enters the callee's own
+                    // code, and its mark names the definition instead; the
+                    // caller stepped the call's line before the CALL.)
+                    if let Some(range) = range.filter(|_| is_inlined) {
                         let depth = self.frames.len();
                         if !is_builtin
                             && self.frames.last().is_some_and(|f| f.registered)
@@ -356,7 +382,8 @@ impl<'a> TraceBuilder<'a> {
         while self.frames.last().is_some_and(|f| f.f_idx != f_idx) {
             let f = self.frames.pop().unwrap();
             if f.registered {
-                self.writer.register_return(NONE_VALUE);
+                let value = self.no_value(UNWOUND);
+                self.writer.register_return(value);
             }
         }
         if !self.frames.last().unwrap().registered {
@@ -373,12 +400,19 @@ impl<'a> TraceBuilder<'a> {
         }
         self.frames.pop();
         let ret_ty = self.debug.functions.get(&f_idx).and_then(|f| f.return_ty);
-        // A function returning nothing (`void`) leaves no slots.
-        let value = ret_ty
-            .filter(|_| !ret_slots.is_empty())
-            .and_then(|ty| self.value(ty, ret_slots, step, layout))
-            .map(|v| self.record(&v))
-            .unwrap_or(NONE_VALUE);
+        let returns_void = ret_ty
+            .and_then(|ty| self.debug.ty(ty))
+            .is_some_and(|t| t["kind"] == "void");
+        // A `void` function returns nothing, whatever slots its leave mark
+        // names (a `mutate self` method names the mutated `self`).
+        let value = if returns_void || ret_ty.is_none() {
+            NONE_VALUE
+        } else {
+            match ret_ty.and_then(|ty| self.value(ty, ret_slots, step, layout)) {
+                Some(v) => self.record(&v),
+                None => self.no_value(NOT_PLACED),
+            }
+        };
         self.writer.register_return(value);
     }
 
@@ -396,7 +430,8 @@ impl<'a> TraceBuilder<'a> {
                 while self.frames.len() > depth + 1 {
                     let f = self.frames.pop().unwrap();
                     if f.registered {
-                        self.writer.register_return(NONE_VALUE);
+                        let value = self.no_value(UNWOUND);
+                        self.writer.register_return(value);
                     }
                 }
             }

@@ -237,6 +237,8 @@ pub struct StructInfo {
     pub fields: Vec<(String, usize)>,
     /// The serialization prefix (`struct (0x...) Name`): value and bit length.
     pub prefix: Option<(u64, u16)>,
+    /// Type parameters of a generic struct (`Pair<A, B>`), in order.
+    pub type_params: Vec<String>,
 }
 
 /// Everything the compiler told us about the program it compiled.
@@ -339,12 +341,19 @@ impl DebugInfo {
                         .as_u64()
                         .zip(d["prefix"]["prefix_len"].as_u64())
                         .map(|(n, l)| (n, l as u16));
+                    let type_params = d["type_params"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect();
                     structs.insert(
                         name.clone(),
                         StructInfo {
                             name,
                             fields,
                             prefix,
+                            type_params,
                         },
                     );
                 }
@@ -387,6 +396,35 @@ impl DebugInfo {
     }
 
     /// The type at `idx`, as the compiler wrote it.
+    /// The struct a `StructRef` type `idx` names, and its fields' types with
+    /// the type's arguments put in for the struct's type parameters (a
+    /// field of type `A` in `Pair<int, coins>` is an `int`). A field whose
+    /// type only contains a parameter (`A?`) keeps the parameter.
+    pub fn struct_fields(&self, idx: usize) -> Option<(&StructInfo, Vec<(String, usize)>)> {
+        let t = self.ty(idx)?;
+        let info = self.structs.get(t["struct_name"].as_str()?)?;
+        let args: Vec<usize> = t["type_args_ty_idx"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_u64().map(|a| a as usize))
+            .collect();
+        let fields = info
+            .fields
+            .iter()
+            .map(|(name, f)| {
+                let substituted = self
+                    .ty(*f)
+                    .filter(|ft| ft["kind"] == "genericT")
+                    .and_then(|ft| ft["name_t"].as_str())
+                    .and_then(|p| info.type_params.iter().position(|q| q == p))
+                    .and_then(|i| args.get(i).copied());
+                (name.clone(), substituted.unwrap_or(*f))
+            })
+            .collect();
+        Some((info, fields))
+    }
+
     pub fn ty(&self, idx: usize) -> Option<&Json> {
         self.types.get(idx)
     }
@@ -403,7 +441,22 @@ impl DebugInfo {
             "varintN" => format!("varint{}", t["n"]),
             "varuintN" => format!("varuint{}", t["n"]),
             "bitsN" => format!("bits{}", t["n"]),
-            "StructRef" => t["struct_name"].as_str().unwrap_or("?").to_string(),
+            "StructRef" => {
+                let name = t["struct_name"].as_str().unwrap_or("?").to_string();
+                let args: Vec<String> = t["type_args_ty_idx"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_u64)
+                    .map(|i| self.type_name(i as usize))
+                    .collect();
+                if args.is_empty() {
+                    name
+                } else {
+                    format!("{name}<{}>", args.join(", "))
+                }
+            }
+            "genericT" => t["name_t"].as_str().unwrap_or("?").to_string(),
             "AliasRef" => t["alias_name"].as_str().unwrap_or("?").to_string(),
             "cellOf" => format!("Cell<{}>", inner("inner_ty_idx").unwrap_or_default()),
             "nullable" => format!("{}?", inner("inner_ty_idx").unwrap_or_default()),
