@@ -3535,12 +3535,16 @@ fn test_match_test_via_ct_print_full() {
             ("s".into(), "Variant".into()),
             ("status".into(), "Variant".into()),
             ("result".into(), "Int".into()),
+            // The Active arm binds its payload `n`, then rebinds result.
+            ("n".into(), "Int".into()),
             ("result".into(), "Int".into()),
             ("a".into(), "Int".into()),
             // dispatch_failed: s = Failed { reason: 13 }.
             ("s".into(), "Variant".into()),
             ("status".into(), "Variant".into()),
             ("result".into(), "Int".into()),
+            // The Failed arm binds its payload `reason`, then rebinds result.
+            ("reason".into(), "Int".into()),
             ("result".into(), "Int".into()),
             ("f".into(), "Int".into()),
             ("total".into(), "Int".into()),
@@ -5317,6 +5321,82 @@ fn test_multi_message_dispatch_first_message_only_pin() {
         absorbed.is_empty(),
         "the <toplevel> root steps on handler lines {absorbed:?}"
     );
+}
+
+/// `match` selects the arm of the scrutinee's own variant and binds its
+/// payload locally: in each `classify` frame exactly one arm line is
+/// stepped, and that step carries the arm's payload binding (`n = 7`
+/// for `Active(n)`, `reason = 13` for `Failed(reason)`, none for
+/// `Pending`) followed by the result the arm computes, which the frame
+/// returns.  The payload names occur on no other step.
+#[test]
+fn test_match_test_branch_selection() {
+    let Some((doc, _)) =
+        record_and_dump_full("test_match_test_branch_selection", "match_test.tolk")
+    else {
+        return;
+    };
+
+    // Arm lines of the `match` in `classify`.
+    let arm_lines = [38, 39, 40];
+    // (variant, arm line, payload binding, result)
+    type Payload = Option<(&'static str, i64)>;
+    let expected: [(&str, i64, Payload, i64); 3] = [
+        ("Pending", 38, None, 0),
+        ("Active", 39, Some(("n", 7)), 7),
+        ("Failed", 40, Some(("reason", 13)), -13),
+    ];
+    let var = |name: &str, i: i64| serde_json::json!({"varname": name, "value": {"kind": "Int", "i": i, "type": "int"}});
+
+    let calls = call_entries_of(&doc, "classify");
+    assert_eq!(calls.len(), expected.len(), "classify calls");
+    for (call, (variant, arm, payload, result)) in calls.iter().zip(expected) {
+        let status = &call["args"][0]["value"];
+        assert_eq!(status["kind"], "Variant", "{status}");
+        assert_eq!(status["discriminator"], variant, "{status}");
+
+        let steps = frame_steps(&doc, call);
+        let arm_steps: Vec<&&serde_json::Value> = steps
+            .iter()
+            .filter(|s| arm_lines.contains(&s["line"].as_i64().expect("line")))
+            .collect();
+        assert_eq!(arm_steps.len(), 1, "{variant}: arm steps {arm_steps:?}");
+        assert_eq!(arm_steps[0]["line"], arm, "{variant}: the arm stepped");
+
+        let vars: Vec<serde_json::Value> = arm_steps[0]["vars"]
+            .as_array()
+            .expect("vars")
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "varname": v["varname"],
+                    "value": named_types(&doc, &v["value"]),
+                })
+            })
+            .collect();
+        let mut want: Vec<serde_json::Value> = payload
+            .iter()
+            .map(|(name, value)| var(name, *value))
+            .collect();
+        want.push(var("result", result));
+        assert_eq!(vars, want, "{variant}: bindings on the arm's step");
+
+        let exit = call_exit_of(&doc, call);
+        assert_eq!(exit["return_value"]["i"], result, "{variant}: {exit}");
+    }
+
+    for name in ["n", "reason"] {
+        let carriers: Vec<i64> = events_of_kind(&doc, "step")
+            .into_iter()
+            .filter(|s| step_var(s, name).is_some())
+            .map(|s| s["step_index"].as_i64().expect("step_index"))
+            .collect();
+        assert_eq!(
+            carriers.len(),
+            1,
+            "`{name}` is bound on one step only: {carriers:?}"
+        );
+    }
 }
 
 // ===========================================================================

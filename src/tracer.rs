@@ -389,6 +389,12 @@ pub struct TolkTracer {
     /// consumed by `evaluate_program`).  See
     /// `parse_multi_message_directive` for the parser.
     source_text: Option<String>,
+    /// Payload bindings a `match` arm introduced (`Active(n)` binds
+    /// `n`) that are not yet on the trace.  They are in scope only
+    /// inside the arm, so `step` registers them right after the arm
+    /// body's first step; whatever the body never steps through is
+    /// dropped when the arm ends.
+    pending_arm_bindings: Vec<(String, Value)>,
 }
 
 impl TolkTracer {
@@ -441,6 +447,7 @@ impl TolkTracer {
             storage_data: None,
             variant_constructors: variant_ctors,
             source_text: Some(source_code.to_string()),
+            pending_arm_bindings: Vec::new(),
         };
 
         // -- 3. Initialise output files --
@@ -1280,7 +1287,7 @@ impl TolkTracer {
                 line,
             } => {
                 // Emit Step event.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
 
                 if let Some(raw_val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
                     // Type-driven lift: when the LHS declares a Tolk
@@ -1327,7 +1334,7 @@ impl TolkTracer {
             }
             Statement::Assign { name, expr, line } => {
                 // Emit Step event for the assignment line.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
 
                 if let Some(val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
                     let value = self.value_to_record(&val);
@@ -1337,7 +1344,7 @@ impl TolkTracer {
                 Ok(BlockExit::Fallthrough)
             }
             Statement::Return { expr, line } => {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
 
                 let val = self.eval_expr_to_value(expr, env, source_path, func_map)?;
                 Ok(BlockExit::Returned(val))
@@ -1358,7 +1365,7 @@ impl TolkTracer {
             } => {
                 // Emit a Step event for the if-header line so the
                 // branch shows up in the calltrace pane.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 let cond_val = self.eval_cond(cond, env, source_path, func_map)?;
                 let arm = if cond_val { then_block } else { else_block };
                 self.execute_block(source_path, arm, func_map, env, sym_stack)
@@ -1366,7 +1373,7 @@ impl TolkTracer {
             Statement::While { cond, body, line } => {
                 // Emit a Step event for the loop header so the loop
                 // construct itself shows up in the trace.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 let mut iters = 0u32;
                 loop {
                     if iters >= LOOP_ITERATION_BOUND {
@@ -1392,7 +1399,7 @@ impl TolkTracer {
                 body,
                 line,
             } => {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 let count = self
                     .eval_expr_to_value(count_expr, env, source_path, func_map)?
                     .and_then(|v| v.as_i64())
@@ -1415,7 +1422,7 @@ impl TolkTracer {
                 Ok(BlockExit::Fallthrough)
             }
             Statement::DoUntil { body, cond, line } => {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 let mut iters = 0u32;
                 loop {
                     if iters >= LOOP_ITERATION_BOUND {
@@ -1442,7 +1449,7 @@ impl TolkTracer {
                 // expression for its side effects (`set_data(c);`,
                 // method-chain mutations on a builder, etc.).  The
                 // returned value is intentionally discarded.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 let _ = self.eval_expr_to_value(expr, env, source_path, func_map)?;
                 Ok(BlockExit::Fallthrough)
             }
@@ -1456,7 +1463,7 @@ impl TolkTracer {
                 // Emit a Step event for the guard line so the branch
                 // shows up in the calltrace pane regardless of whether
                 // the gate trips.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 // Evaluate the condition.  `eval_cond` already
                 // normalises any TVM-side `-1` ("true") and missing
                 // values to a Rust `bool`; we then route that against
@@ -1491,7 +1498,7 @@ impl TolkTracer {
             } => {
                 // Emit a Step event for the match-header line so the
                 // dispatch shows up in the calltrace pane.
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line as i64));
+                self.step(source_path, *line);
                 // Resolve the scrutinee to a `Value::Struct` so we
                 // can read its variant tag (the `type_name`) and any
                 // payload field.  A non-struct scrutinee produces no
@@ -1525,12 +1532,29 @@ impl TolkTracer {
                 // Bind the variant payload (if the arm names one)
                 // before executing the body.  Tolk's `Active(n)`
                 // form binds `n` to the variant's first field for
-                // the duration of the arm.
+                // the duration of the arm.  The binding reaches the
+                // trace on the arm body's first step, where it is in
+                // scope.
                 if let (Some(binder), Some(payload)) = (&arm.payload_binding, &first_field) {
                     env.insert(binder.clone(), payload.clone());
+                    self.pending_arm_bindings
+                        .push((binder.clone(), payload.clone()));
                 }
-                self.execute_block(source_path, &arm.body, func_map, env, sym_stack)
+                let exit = self.execute_block(source_path, &arm.body, func_map, env, sym_stack);
+                self.pending_arm_bindings.clear();
+                exit
             }
+        }
+    }
+
+    /// Register a Step event at `line`, followed by any `match`-arm
+    /// payload bindings waiting for the arm body's first step (see
+    /// `pending_arm_bindings`).
+    fn step(&mut self, source_path: &Path, line: u32) {
+        TraceWriter::register_step(&mut *self.writer, source_path, Line(line as i64));
+        for (name, value) in std::mem::take(&mut self.pending_arm_bindings) {
+            let record = self.value_to_record(&value);
+            TraceWriter::register_variable_with_full_value(&mut *self.writer, &name, record);
         }
     }
 
