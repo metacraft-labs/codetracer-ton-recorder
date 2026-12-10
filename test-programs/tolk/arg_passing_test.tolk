@@ -14,7 +14,10 @@
 //     the caller's binding,
 //   * the four-deep call chain `compute -> chain_calls -> add ->
 //     square` end-to-end, with each nested call carrying its own
-//     argument list.
+//     argument list,
+//   * literal-only (`add(2, 3)`), mixed (`add(base, 4)`) and
+//     variable-only (`blend(x, y, z)`) actual lists, including the
+//     three-formal `blend`.
 //
 // This is the unlock fixture for every other multi-arg M10 program;
 // without it `persistent_storage_test`, `contract_entrypoints_test`,
@@ -31,6 +34,11 @@ fun square(n: int): int {
     return sq;
 }
 
+fun blend(a: int, b: int, c: int): int {
+    var mixed: int = a * b + c;
+    return mixed;
+}
+
 fun chain_calls(seed: int): int {
     var doubled: int = add(seed, seed);
     var squared: int = square(doubled);
@@ -42,7 +50,12 @@ fun compute(): int {
     var sum: int = add(base, 4);
     var sq: int = square(base);
     var chained: int = chain_calls(base);
-    var combined: int = sum + sq + chained;
+    var lit: int = add(2, 3);
+    var x: int = 2;
+    var y: int = 5;
+    var z: int = 7;
+    var blended: int = blend(x, y, z);
+    var combined: int = sum + sq + chained + lit + blended;
     return combined;
 }
 

@@ -1282,9 +1282,10 @@ fn test_cell_ops_test_storage_io_events() {
 /// recognised bare zero-arg `name()` shapes; every multi-arg call
 /// dropped on the floor, leaving caller-bindings unevaluated.  This
 /// test guards against the regression by asserting on the full
-/// per-iteration variable trail, the six-call sequence
-/// (`compute -> add -> square -> chain_calls -> add -> square`)
-/// and every helper's return value.
+/// per-iteration variable trail, the eight-call sequence
+/// (`compute -> add -> square -> chain_calls -> add -> square -> add
+/// -> blend`), with literal-only, mixed and variable-only actual
+/// lists, and every helper's return value.
 #[test]
 fn test_arg_passing_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1312,24 +1313,26 @@ fn test_arg_passing_test_via_ct_print_full() {
             "compute",
             "add",
             "square",
-            "chain_calls"
+            "chain_calls",
+            "blend"
         ],
     );
 
     let counts = &doc["counts"];
-    // 19 steps:
+    // 28 steps:
     //   2 outer (toplevel-line-1 + main dispatch)
-    //   compute (5 var bindings + return) = 6
-    //   add called twice from compute / chain_calls: each call emits a
-    //   per-formal step (line of caller) carrying the bound a/b plus a
-    //   step at line 25 carrying the resulting `sum`, i.e. 2 steps per
-    //   invocation × 2 = 4 steps.
+    //   compute (10 var bindings + return) = 11
+    //   add called three times (twice from compute, once from
+    //   chain_calls): a step at line 28 carrying the bound a/b and the
+    //   resulting `sum`, plus the return step, i.e. 2 steps per
+    //   invocation × 3 = 6 steps.
     //   square called twice (from compute and chain_calls): 2 × 2 = 4 steps.
     //   chain_calls (2 var bindings + return) = 3
-    //   = 2 + 6 + 4 + 4 + 3 = 19.
-    assert_eq!(counts["steps"].as_u64(), Some(19), "steps; counts={counts}");
-    // 6 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
+    //   blend called once: 2 steps.
+    //   = 2 + 11 + 6 + 4 + 3 + 2 = 28.
+    assert_eq!(counts["steps"].as_u64(), Some(28), "steps; counts={counts}");
+    // 8 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(9), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1337,14 +1340,14 @@ fn test_arg_passing_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 19 steps + 7 call_entry + 7 call_exit = 33 events.
-    assert_eq!(events.len(), 33, "events.len()");
+    // 28 steps + 9 call_entry + 9 call_exit = 46 events.
+    assert_eq!(events.len(), 46, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // Call entry order (encountered while walking compute's body in
     // source order), under the `<toplevel>` root frame the writer's
-    // `start` opens.  add and square each appear twice — once from
-    // compute directly and once inside chain_calls.
+    // `start` opens.  square appears twice and add three times — from
+    // compute directly and inside chain_calls.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
@@ -1355,12 +1358,15 @@ fn test_arg_passing_test_via_ct_print_full() {
             "chain_calls".to_string(),
             "add".to_string(),
             "square".to_string(),
+            "add".to_string(),
+            "blend".to_string(),
         ],
     );
 
     // Call exit order: innermost first.  Inside chain_calls, add
-    // exits first, then square, then chain_calls; compute closes next
-    // and the `<toplevel>` root frame closes last.
+    // exits first, then square, then chain_calls; the literal-only add
+    // and blend follow, compute closes next and the `<toplevel>` root
+    // frame closes last.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
@@ -1369,6 +1375,8 @@ fn test_arg_passing_test_via_ct_print_full() {
             "add".to_string(),
             "square".to_string(),
             "chain_calls".to_string(),
+            "add".to_string(),
+            "blend".to_string(),
             "compute".to_string(),
             "<toplevel>".to_string(),
         ],
@@ -1409,8 +1417,24 @@ fn test_arg_passing_test_via_ct_print_full() {
             ("squared".into(), 36),
             // Bridge binding back in compute: chained = 36.
             ("chained".into(), 36),
-            // Final accumulator: 7 + 9 + 36 = 52.
-            ("combined".into(), 52),
+            // add(2, 3), literal actuals only: a=2, b=3, sum=5.
+            ("a".into(), 2),
+            ("b".into(), 3),
+            ("sum".into(), 5),
+            // Bridge binding back in compute: lit = 5; then x, y, z.
+            ("lit".into(), 5),
+            ("x".into(), 2),
+            ("y".into(), 5),
+            ("z".into(), 7),
+            // blend(x, y, z): a=2, b=5, c=7, mixed = 2 * 5 + 7 = 17.
+            ("a".into(), 2),
+            ("b".into(), 5),
+            ("c".into(), 7),
+            ("mixed".into(), 17),
+            // Bridge binding back in compute: blended = 17.
+            ("blended".into(), 17),
+            // Final accumulator: 7 + 9 + 36 + 5 + 17 = 74.
+            ("combined".into(), 74),
         ],
     );
 
@@ -1420,7 +1444,9 @@ fn test_arg_passing_test_via_ct_print_full() {
     //   add -> 6 (from chain_calls; seed+seed = 3+3)
     //   square -> 36 (from chain_calls; doubled^2 = 6^2)
     //   chain_calls -> 36
-    //   compute -> 52
+    //   add -> 5 (2 + 3)
+    //   blend -> 17 (2 * 5 + 7)
+    //   compute -> 74
     let returns: Vec<i64> = program_call_exits(&doc)
         .iter()
         .map(|e| {
@@ -1429,7 +1455,7 @@ fn test_arg_passing_test_via_ct_print_full() {
             rv["i"].as_i64().expect("Int.i")
         })
         .collect();
-    assert_eq!(returns, vec![7, 9, 6, 36, 36, 52]);
+    assert_eq!(returns, vec![7, 9, 6, 36, 36, 5, 17, 74]);
 
     // Each call_entry must carry the resolved actuals as `args`
     // (NOT NONE_VALUE placeholders).  This pins the call-arg
@@ -5669,6 +5695,92 @@ fn test_function_attributes_test_method_id_recorded() {
         assert!(
             !stepped.contains(&attribute_line),
             "{helper}: its attribute line {attribute_line} is stepped"
+        );
+    }
+}
+
+/// Every call binds each formal to its actual.  For each call of `add`,
+/// `square`, `chain_calls` and `blend` — literal-only (`add(2, 3)`),
+/// mixed (`add(base, 4)`) and variable-only (`blend(x, y, z)`) actual
+/// lists alike — the call's argument list names the callee's formals in
+/// declaration order with the actual values, and the callee's first
+/// step (its param-intro step) carries the same bindings.
+#[test]
+fn test_arg_passing_test_formals_bound() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_arg_passing_test_formals_bound",
+        "arg_passing_test.tolk",
+    ) else {
+        return;
+    };
+
+    // The formals, read from the fixture's own declarations.
+    let source = std::fs::read_to_string(test_programs_dir().join("arg_passing_test.tolk"))
+        .expect("read fixture");
+    let formals_of = |function: &str| -> Vec<String> {
+        let head = format!("fun {function}(");
+        let line = source
+            .lines()
+            .find(|l| l.starts_with(&head))
+            .unwrap_or_else(|| panic!("fixture declares {function}"));
+        let params = &line[head.len()..line.find(')').expect("closing paren")];
+        params
+            .split(',')
+            .map(|p| p.split(':').next().expect("formal name").trim().to_string())
+            .collect()
+    };
+
+    // Each call in order with its actual values, worked out from the
+    // fixture: base = 3, doubled = seed + seed = 6, (x, y, z) = (2, 5, 7).
+    let expected: [(&str, Vec<i64>); 7] = [
+        ("add", vec![3, 4]),
+        ("square", vec![3]),
+        ("chain_calls", vec![3]),
+        ("add", vec![3, 3]),
+        ("square", vec![6]),
+        ("add", vec![2, 3]),
+        ("blend", vec![2, 5, 7]),
+    ];
+    let calls: Vec<&serde_json::Value> = events_of_kind(&doc, "call_entry")
+        .into_iter()
+        .filter(|e| e["function"] != "<toplevel>" && e["function"] != "compute")
+        .collect();
+    assert_eq!(calls.len(), expected.len(), "helper calls");
+
+    for (call, (function, actuals)) in calls.iter().zip(expected) {
+        assert_eq!(call["function"], function, "call order");
+        let want: Vec<(String, i64)> = formals_of(function).into_iter().zip(actuals).collect();
+
+        let args: Vec<(String, i64)> = call["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().expect("varname").to_string(),
+                    a["value"]["i"]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{function}: non-Int argument {a}")),
+                )
+            })
+            .collect();
+        assert_eq!(args, want, "{function}: call arguments");
+
+        let steps = frame_steps(&doc, call);
+        let intro = steps
+            .first()
+            .unwrap_or_else(|| panic!("{function}: no step in its frame"));
+        let at_intro: Vec<(String, i64)> = want
+            .iter()
+            .map(|(name, _)| {
+                let value = step_var(intro, name)
+                    .unwrap_or_else(|| panic!("{function}: `{name}` unbound at {intro}"));
+                (name.clone(), value["i"].as_i64().expect("Int.i"))
+            })
+            .collect();
+        assert_eq!(
+            at_intro, want,
+            "{function}: formals at the param-intro step"
         );
     }
 }
