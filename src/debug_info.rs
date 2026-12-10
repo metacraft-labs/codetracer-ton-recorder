@@ -214,6 +214,13 @@ impl MarkPositions {
             .unwrap_or(&[])
     }
 
+    /// Whether mark `id` sits anywhere in the code.
+    pub fn places(&self, id: u32) -> bool {
+        self.by_cont
+            .values()
+            .any(|offs| offs.values().any(|ids| ids.contains(&id)))
+    }
+
     /// Number of continuations that carry marks.
     pub fn continuation_count(&self) -> usize {
         self.by_cont.len()
@@ -257,6 +264,9 @@ pub struct DebugInfo {
     pub structs: HashMap<String, StructInfo>,
     /// Type aliases by name: the aliased type's index.
     pub aliases: HashMap<String, usize>,
+    /// For each instantiated generic struct type (`Pair<int, bool>`), by its
+    /// type index: its fields' concrete types, as the compiler reports them.
+    pub instantiations: HashMap<usize, Vec<usize>>,
     /// Functions by function index.
     pub functions: HashMap<usize, FunctionInfo>,
 }
@@ -290,6 +300,38 @@ impl DebugInfo {
             marks[id] = Mark::from_json(m);
         }
 
+        // The assembler keys the marks by the code's hash, so two functions
+        // that compile to identical code share one entry, and it keeps only
+        // one function's marks. The other function's entry then sits
+        // nowhere, and its calls would be shown as calls to the one kept,
+        // on its lines. Such a program is refused rather than mislabelled.
+        let unplaced: Vec<&str> = marks
+            .iter()
+            .enumerate()
+            .filter_map(|(id, m)| match m {
+                Mark::EnterFun {
+                    name,
+                    is_inlined: false,
+                    is_builtin: false,
+                    ..
+                } if !positions.places(id as u32) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !unplaced.is_empty() {
+            return Err(eyre!(
+                "the compiler's debug marks place no code for {}: the assembler keys \
+                 marks by the code's hash, so a function whose code is identical to \
+                 another's shares its marks, and a trace could not tell which of \
+                 them ran",
+                unplaced
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+
         let mut files = Vec::new();
         for f in types_json["files"].as_array().into_iter().flatten() {
             let id = f["file_id"].as_u64().unwrap_or(0) as usize;
@@ -314,15 +356,28 @@ impl DebugInfo {
         let mut structs = HashMap::new();
         let mut aliases = HashMap::new();
         let decls = types_json["declarations"].as_array().into_iter().flatten();
-        let insts = types_json["struct_instantiations"]
+        let mut instantiations = HashMap::new();
+        for inst in types_json["struct_instantiations"]
             .as_array()
             .into_iter()
-            .flatten();
+            .flatten()
+        {
+            if let (Some(idx), Some(fields)) = (
+                inst["ty_idx"].as_u64(),
+                inst["monomorphic_fields_ty_idx"].as_array(),
+            ) {
+                let fields = fields
+                    .iter()
+                    .filter_map(|f| f.as_u64().map(|f| f as usize))
+                    .collect();
+                instantiations.insert(idx as usize, fields);
+            }
+        }
         let alias_insts = types_json["alias_instantiations"]
             .as_array()
             .into_iter()
             .flatten();
-        for d in decls.chain(insts).chain(alias_insts) {
+        for d in decls.chain(alias_insts) {
             let name = d["name"].as_str().unwrap_or("").to_string();
             match d["kind"].as_str() {
                 Some("struct") | None if d["fields"].is_array() => {
@@ -386,6 +441,7 @@ impl DebugInfo {
             types,
             structs,
             aliases,
+            instantiations,
             functions,
         })
     }
@@ -403,6 +459,18 @@ impl DebugInfo {
     pub fn struct_fields(&self, idx: usize) -> Option<(&StructInfo, Vec<(String, usize)>)> {
         let t = self.ty(idx)?;
         let info = self.structs.get(t["struct_name"].as_str()?)?;
+        // The compiler states an instantiation's field types; use them.
+        if let Some(concrete) = self.instantiations.get(&idx) {
+            if concrete.len() == info.fields.len() {
+                let fields = info
+                    .fields
+                    .iter()
+                    .zip(concrete)
+                    .map(|((name, _), ty)| (name.clone(), *ty))
+                    .collect();
+                return Some((info, fields));
+            }
+        }
         let args: Vec<usize> = t["type_args_ty_idx"]
             .as_array()
             .into_iter()

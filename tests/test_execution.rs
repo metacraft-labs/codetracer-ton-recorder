@@ -453,3 +453,98 @@ fn test_raised_exceptions_carry_their_codes() {
         );
     }
 }
+
+/// Two functions that compile to identical code share one entry in the
+/// compiler's mark table, so a trace could not tell which of them ran. The
+/// program is refused, naming the function whose marks were lost, rather
+/// than traced with one function's calls shown as the other's.
+/// Control: the same program with the two bodies made different is traced,
+/// with each call under its own name.
+#[test]
+fn test_functions_with_identical_code_are_refused_not_mislabelled() {
+    let test = "test_functions_with_identical_code_are_refused_not_mislabelled";
+    let program = |second_body: &str| {
+        format!(
+            "@noinline\nfun inc1(x: int): int {{\n    return x + 1;\n}}\n\n\
+             @noinline\nfun inc2(y: int): int {{\n    return {second_body};\n}}\n\n\
+             fun main(n: int): int {{\n    var a = inc1(n);\n    return inc2(a);\n}}\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let twins = dir.path().join("twins.tolk");
+    std::fs::write(&twins, program("y + 1")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let err = record_with(&twins, out.path(), &args(&[5]))
+        .expect_err("identical functions must not be traced");
+    assert!(
+        format!("{err:#}").contains("place no code for `inc1`"),
+        "the error names the function: {err:#}"
+    );
+    assert!(std::fs::read_dir(out.path()).unwrap().next().is_none());
+
+    let distinct = dir.path().join("distinct.tolk");
+    std::fs::write(&distinct, program("y + 2")).unwrap();
+    let Some((doc, outcome)) = record_and_print(test, &distinct, &args(&[5])) else {
+        return;
+    };
+    assert_eq!(outcome.exit_code, 0);
+    let calls: Vec<(String, i64)> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] != "<toplevel>")
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap().to_string(),
+                int_of(&e["return_value"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![("inc1".into(), 6), ("inc2".into(), 8), ("main".into(), 8)]
+    );
+}
+
+/// Each instantiation of a generic struct is decoded with its own field
+/// types: `Pair<int, bool>` and `Pair<bool, int>` in one program, the
+/// second built from the first by a function.
+#[test]
+fn test_each_instantiation_of_a_generic_struct_has_its_own_field_types() {
+    let test = "test_each_instantiation_of_a_generic_struct_has_its_own_field_types";
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("pairs.tolk");
+    std::fs::write(
+        &program,
+        "struct Pair<A, B> {\n    first: A\n    second: B\n}\n\n\
+         @noinline\nfun swap(p: Pair<int, bool>): Pair<bool, int> {\n    \
+         return { first: p.second, second: p.first };\n}\n\n\
+         fun main(n: int): int {\n    var p: Pair<int, bool> = { first: n, second: n > 3 };\n    \
+         var q = swap(p);\n    var total = q.second;\n    if (q.first) {\n        \
+         total += 100;\n    }\n    return total;\n}\n",
+    )
+    .unwrap();
+    let Some((doc, outcome)) = record_and_print(test, &program, &args(&[5])) else {
+        return;
+    };
+    assert_eq!(outcome.exit_code, 0);
+    let kinds = |v: &serde_json::Value| -> Vec<(String, String)> {
+        assert_eq!(v["kind"], "Struct", "{v}");
+        v["field_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let shown = f.get("i").or_else(|| f.get("b")).unwrap().to_string();
+                (f["kind"].as_str().unwrap().to_string(), shown)
+            })
+            .collect()
+    };
+    let field = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert_eq!(
+        kinds(last_value(&doc, "p").expect("p is shown")),
+        vec![field("Int", "5"), field("Bool", "true")]
+    );
+    assert_eq!(
+        kinds(last_value(&doc, "q").expect("q is shown")),
+        vec![field("Bool", "true"), field("Int", "5")]
+    );
+}
