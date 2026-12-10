@@ -50,6 +50,9 @@ fn flow_test_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-programs/tolk/flow_test.tolk")
 }
 
+/// The arguments `flow_test.tolk` is recorded with (its header says so).
+const FLOW_TEST_ARGS: [&str; 4] = ["--arg", "10", "--arg", "32"];
+
 // ===========================================================================
 // Smoke tests
 // ===========================================================================
@@ -156,8 +159,13 @@ fn test_recorded_trace_via_ct_print_json() {
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let source_path = flow_test_path();
-    codetracer_ton_recorder::recorder::record(&source_path, &out_dir)
+    let options = codetracer_ton_recorder::recorder::RecordOptions {
+        args: vec![10.into(), 32.into()],
+        ..Default::default()
+    };
+    let outcome = codetracer_ton_recorder::recorder::record_with(&source_path, &out_dir, &options)
         .expect("recorder should succeed on flow_test.tolk");
+    assert_eq!(outcome.exit_code, 0, "flow_test runs to completion");
 
     let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
         .expect("failed to read output directory")
@@ -272,57 +280,50 @@ fn test_recorded_trace_via_ct_print_json() {
     );
 
     // ----- Step / call counts ----------------------------------------
-    // The TON recorder evaluates `compute()` directly (the `main()`
-    // function is registered but the recorder doesn't trace its body —
-    // only the `compute()` call inside it), emitting one `call_entry`
-    // for `compute` and 8 step events (entry/dispatch + five
-    // let-bindings + final-expression line + the post-call
-    // return-site step).  Stable properties of the canonical fixture —
-    // if they change, that's a real regression to investigate, not a
-    // flake.
-    //
-    // The second call is `<toplevel>`, the root of the call tree: every
+    // The recording executes `main(10, 32)`, which calls `compute`. The
+    // first call is `<toplevel>`, the root of the call tree: every
     // recording opens with it because the writer's `start(path, line)`
     // registers a `<toplevel>` function and opens its frame at depth 0
     // before any recorder-emitted event — see `trace-events.md`
-    // §"Recorder Integration — Starting a Recording".  It contributes a
-    // call but no step, so the step count is unaffected by it.
+    // §"Recorder Integration — Starting a Recording".
+    //
+    // Steps, from the compiler's location marks along the execution:
+    // <toplevel> 1; main 11 (entry), 12; compute 4 (entry), 5, 5, 6, 6,
+    // 7, 7, 8; main 12 (after the call) — 12 in all. A line appears twice
+    // when the compiler marks both an expression and the declaration it
+    // initializes (`var sum_val = a + b;`: the `a + b`, then `sum_val`).
     let counts = &doc["counts"];
     assert_eq!(
         counts["steps"].as_u64(),
-        Some(8),
-        "expected 8 step events for flow_test.tolk; counts={counts}",
+        Some(12),
+        "expected 12 step events for flow_test.tolk; counts={counts}",
     );
     assert_eq!(
         counts["calls"].as_u64(),
-        Some(2),
-        "expected 2 call events (<toplevel> + compute); counts={counts}",
+        Some(3),
+        "expected 3 call events (<toplevel>, main, compute); counts={counts}",
     );
 
     let events = doc["events"].as_array().expect("events array");
 
-    // ----- Call sequence: <toplevel> then compute ---------------------
+    // ----- Call sequence: <toplevel>, main, compute -------------------
     let call_sequence: Vec<&str> = events
         .iter()
         .filter(|e| e["kind"] == "call_entry")
         .filter_map(|e| e["function"].as_str())
         .collect();
     assert_eq!(
-        call_sequence.len(),
-        2,
-        "expected exactly 2 call_entry events; got {:?}",
-        call_sequence
+        call_sequence,
+        vec!["<toplevel>", "main", "compute"],
+        "expected the root call registered by `start`, then main, then compute"
     );
-    assert_eq!(
-        call_sequence[0], "<toplevel>",
-        "expected the root call registered by `start` first; got {:?}",
-        call_sequence
-    );
-    assert!(
-        call_sequence[1].ends_with("compute"),
-        "expected the second call to be `compute`; got {:?}",
-        call_sequence
-    );
+
+    let lines: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .map(|e| e["line"].as_i64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![1, 11, 12, 4, 5, 5, 6, 6, 7, 7, 8, 12]);
 
     // ----- Exact decoded variable values ------------------------------
     // Collect every (varname, i64) pair surfaced by step events.  These
@@ -436,6 +437,7 @@ fn test_env_out_dir_used_when_flag_omitted() {
     let output = Command::new(env!("CARGO_BIN_EXE_codetracer-ton-recorder"))
         .args(["record"])
         .arg(&source_path)
+        .args(FLOW_TEST_ARGS)
         .env("CODETRACER_TON_RECORDER_OUT_DIR", &env_out_dir)
         // Make sure the env-var doesn't bleed in from the developer's shell.
         .env_remove("CODETRACER_TON_RECORDER_DISABLED")
@@ -483,6 +485,7 @@ fn test_env_disabled_skips_recording() {
     let output = Command::new(env!("CARGO_BIN_EXE_codetracer-ton-recorder"))
         .args(["record"])
         .arg(&source_path)
+        .args(FLOW_TEST_ARGS)
         .args(["--out-dir"])
         .arg(&out_dir)
         .env("CODETRACER_TON_RECORDER_DISABLED", "1")

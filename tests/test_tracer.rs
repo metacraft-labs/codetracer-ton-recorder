@@ -1,4386 +1,873 @@
-// Test doc-comments mix prose with bulleted continuations describing
-// expected event streams; clippy::doc_lazy_continuation objects to
-// the indentation but the layout is intentional.
-#![allow(clippy::doc_lazy_continuation)]
-
-//! Integration tests for the Tolk/TON tracer.
+//! Strict trace tests: every fixture, recorded with each invocation its
+//! header states, decoded with `ct-print --full`.
+//!
+//! The pins below were not copied from the recorder. The calls, arguments,
+//! return values, exit codes and the lines that must or must not be stepped
+//! were derived by hand from each fixture's source, then compared with what
+//! the recorder wrote; they agreed everywhere except where a pin says
+//! otherwise. Raw cell renderings were recomputed from the bits each
+//! fixture stores. `source_steps` is the exact count of source steps the
+//! compiler's location marks yield along the execution — a regression pin
+//! (its shape is checked by the must/never lines and the loop trails).
+//!
+//! Known limits, pinned as such rather than hidden:
+//!
+//! * An inlined call whose result goes straight into the caller's variable
+//!   (`makePoint`, `Bag.create`) has its return value shown as
+//!   `<no value>`: the compiler's marks do not place the returned slots on
+//!   the stack at the return.
+//! * A branch that compiles to no instruction of its own has no step:
+//!   `match_test.tolk` line 26 (`Active => s.level`) is the empty arm the
+//!   assembler elides, so it is absent from the must-step lines.
+//! * Calls that a TVM exception unwound return `<no value>`.
+//!
+//! No mocks: the Tolk compiler, tycho-vm and `ct-print` all run for real.
 
 mod common;
 
-use common::{ct_print_absent, ct_print_path, ct_print_required};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use codetracer_ton_recorder::recorder::{record_with, RecordOutcome};
+use common::{
+    ct_print_absent, ct_print_path, ct_print_required, fixtures_dir, options_from_flags,
+    recorded_invocations,
+};
+
 const CTFS_MAGIC: [u8; 5] = [0xC0, 0xDE, 0x72, 0xAC, 0xE2];
 
-fn test_programs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-programs/tolk")
+/// What one recording of one fixture must show.
+struct Pin {
+    file: &'static str,
+    /// The invocation, exactly as the fixture's header states it.
+    flags: &'static str,
+    exit_code: i32,
+    /// Source steps of the program (the `<toplevel>` step excluded).
+    source_steps: usize,
+    /// Every program call in entry order: `name(arg=value, ...) -> return`.
+    calls: &'static [&'static str],
+    /// Lines (of the fixture, or `other.tolk:line`) that must be stepped.
+    must_step: &'static [&'static str],
+    /// Lines holding statements the run does not execute.
+    never_step: &'static [&'static str],
+    /// Every io event, `Kind: text`, in order.
+    io: &'static [&'static str],
 }
 
-/// Helper: collect every `.ct` file in `out_dir`.
-fn ct_files_in(out_dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(out_dir)
-        .expect("read_dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+const PINS: &[Pin] = &[
+    Pin {
+        file: "address_coins_test.tolk",
+        flags: "--arg 51966 --arg 1500",
+        exit_code: 0,
+        source_steps: 40,
+        calls: &[
+            "main(hash=51966, nanotons=1500) -> 53511",
+            "ownerBits(hash=51966) -> raw x{80000000000000000000000000000000000000000000000000000000000000195FD_} refs=0",
+            "withFee(amount=1500) -> 1545",
+            "pack(owner=\"0:000000000000000000000000000000000000000000000000000000000000cafe\", amount=1545) -> raw x{80000000000000000000000000000000000000000000000000000000000000195FC40C13_} refs=0",
+        ],
+        must_step: &["25", "26", "27", "28", "29", "30", "31", "32", "33", "10", "14", "15", "16", "21"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "arg_passing_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 42,
+        calls: &[
+            "main(a=7, b=3) -> 624",
+            "add(a=7, b=3) -> 10",
+            "square(n=3) -> 9",
+            "chain(seed=7, step=3) -> 605",
+            "add(a=7, b=7) -> 14",
+            "square(n=14) -> 196",
+            "add(a=14, b=3) -> 17",
+            "weighted(x=196, y=17, w=3) -> 605",
+        ],
+        must_step: &["31", "32", "33", "34", "8", "9", "14", "15", "20", "21", "25", "26", "27"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "bitwise_ops_test.tolk",
+        flags: "--arg 240 --arg 15",
+        exit_code: 0,
+        source_steps: 134,
+        calls: &[
+            "main(a=240, b=15) -> 404408",
+            "mix(a=240, b=15) -> 4044",
+            "popCount(v=4044) -> 8",
+        ],
+        must_step: &["30", "31", "32", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "8", "9", "10", "11", "13"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "branch_on_argument_test.tolk",
+        flags: "--arg 20",
+        exit_code: 0,
+        source_steps: 13,
+        calls: &[
+            "main(x=20) -> 45",
+            "bump(x=20) -> 46",
+        ],
+        must_step: &["12", "13", "14", "16", "7", "8"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "branch_on_argument_test.tolk",
+        flags: "--arg 1",
+        exit_code: 0,
+        source_steps: 11,
+        calls: &[
+            "main(x=1) -> 8",
+            "bump(x=1) -> 8",
+        ],
+        must_step: &["12", "13", "16", "7", "8"],
+        never_step: &["14"],
+        io: &[],
+    },
+    Pin {
+        file: "builder_refs_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 56,
+        calls: &[
+            "main(a=7, b=3) -> 10751",
+            "packOuter(a=7, b=3) -> raw x{0AC_} refs=3",
+            "unpack(c=raw x{0AC_} refs=3) -> 10751",
+        ],
+        must_step: &["33", "34", "14", "15", "16", "17", "21", "22", "23", "24", "25", "26", "27", "28", "29"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "cell_ops_test.tolk",
+        flags: "--arg 42 --arg -5",
+        exit_code: 0,
+        source_steps: 36,
+        calls: &[
+            "main(counter=42, delta=-5) -> 47049",
+            "encode(counter=42, delta=-5) -> raw x{0000002AFFFB98C_} refs=0",
+            "decode(c=raw x{0000002AFFFB98C_} refs=0) -> 47049",
+        ],
+        must_step: &["29", "30", "31", "32", "9", "10", "11", "12", "13", "14", "15", "19", "20", "21", "22", "23", "24", "25"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "contract_entrypoints_test.tolk",
+        flags: "--internal-message --msg-value 5000 --msg-body-hex 0000000100000007",
+        exit_code: 0,
+        source_steps: 21,
+        calls: &[
+            "onInternalMessage(in.body=raw x{0000000100000007} refs=0) -> void",
+            "handleInternal(op=1, amount=7) -> 15",
+        ],
+        must_step: &["21", "22", "23", "24", "25", "10", "11", "12"],
+        never_step: &["29", "30", "31", "32", "16", "17"],
+        io: &[],
+    },
+    Pin {
+        file: "contract_entrypoints_test.tolk",
+        flags: "--external-message --msg-body-hex 0000000300000009",
+        exit_code: 0,
+        source_steps: 16,
+        calls: &[
+            "onExternalMessage(inMsg=raw x{0000000300000009} refs=0) -> void",
+            "handleExternal(seq=3, step=9) -> 12",
+        ],
+        must_step: &["29", "30", "31", "32", "16", "17"],
+        never_step: &["21", "22", "23", "24", "25", "10", "11", "12"],
+        io: &[],
+    },
+    Pin {
+        file: "control_flow_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 78,
+        calls: &[
+            "main(a=7, b=3) -> 58",
+            "classify(raw=4) -> 1",
+            "loopSum(limit=3) -> 3",
+            "repeatCount(times=3) -> 6",
+            "doubleUntil(start=3, bound=28) -> 48",
+        ],
+        must_step: &["45", "46", "47", "48", "49", "7", "8", "10", "13", "15", "19", "20", "21", "22", "23", "25", "29", "30", "31", "33", "37", "38", "39", "40", "41"],
+        never_step: &["9", "11"],
+        io: &[],
+    },
+    Pin {
+        file: "error_paths_test.tolk",
+        flags: "--arg 7 --arg 7",
+        exit_code: 13,
+        source_steps: 24,
+        calls: &[
+            "main(n=7, limit=7) -> <no value>",
+            "risky(n=7) -> <no value>",
+            "checkedDiv(a=107, b=0) -> <no value>",
+        ],
+        must_step: &["21", "22", "23", "24", "9", "26", "28", "14", "15"],
+        never_step: &["10", "17", "29"],
+        io: &["TraceLogEvent: TVM exception 7 caught (step 20)", "Error: TVM exception 13: the run ended with exit code 13"],
+    },
+    Pin {
+        file: "flow_test.tolk",
+        flags: "--arg 10 --arg 32",
+        exit_code: 0,
+        source_steps: 11,
+        calls: &[
+            "main(a=10, b=32) -> 94",
+            "compute(a=10, b=32) -> 94",
+        ],
+        must_step: &["12", "5", "6", "7", "8"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "function_attributes_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 30,
+        calls: &[
+            "main(a=7, b=3) -> 12",
+            "ownerScore(seed=7) -> 42",
+            "addInline(a=7, b=3) -> 10",
+            "scaleRef(x=10, factor=3) -> 30",
+            "isPositive(x=-2) -> false",
+        ],
+        must_step: &["34", "35", "36", "37", "38", "9", "10", "15", "16", "21", "22", "27", "30"],
+        never_step: &["28"],
+        io: &[],
+    },
+    Pin {
+        file: "generics_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 37,
+        calls: &[
+            "main(x=7, y=3) -> 34",
+            "larger<int>(a=7, b=3) -> 7",
+            "larger<int>(a=-7, b=-3) -> -3",
+            "larger<coins>(a=7, b=30) -> 30",
+            "makePair<int, coins>(a=7, b=30) -> {7, 30}",
+        ],
+        must_step: &["24", "25", "26", "27", "28", "29", "12", "13", "14", "16", "20"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "imports_test.tolk",
+        flags: "--arg 5 --arg 4",
+        exit_code: 0,
+        source_steps: 19,
+        calls: &[
+            "main(x=5, y=4) -> 140",
+            "double(x=5) -> 10",
+            "Pair.sum(self={10, 4}) -> 14",
+        ],
+        must_step: &["8", "9", "10", "11", "12", "imports_helpers.tolk:12", "imports_helpers.tolk:13", "imports_helpers.tolk:17", "imports_helpers.tolk:18"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "match_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 98,
+        calls: &[
+            "main(a=7, b=3) -> -97",
+            "pick(selector=7, payload=3) -> Active{6}",
+            "score(s=Active{6}) -> 6",
+            "pick(selector=8, payload=3) -> Failed{103}",
+            "score(s=Failed{103}) -> -103",
+            "pick(selector=9, payload=3) -> Pending{3}",
+            "score(s=Pending{3}) -> 0",
+        ],
+        must_step: &["33", "34", "35", "36", "37", "38", "40", "14", "15", "17", "18", "20", "24", "25", "27", "29"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "method_receivers_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 23,
+        calls: &[
+            "main(x=7, y=3) -> 27",
+            "Bag.create(a=7, b=3) -> <no value>",
+            "Bag.add(self={7, 3}, extra=21) -> void",
+            "Bag.total(self={28, 2}) -> 30",
+            "int.clampTo(self=30, limit=25) -> 25",
+        ],
+        must_step: &["30", "31", "32", "33", "34", "13", "17", "21", "22", "26"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "multi_message_dispatch_test.tolk",
+        flags: "--internal-message --msg-body-hex 0000000100000032",
+        exit_code: 0,
+        source_steps: 24,
+        calls: &[
+            "onInternalMessage(in.body=raw x{0000000100000032} refs=0) -> void",
+            "handleDeposit(amount=50) -> 150",
+        ],
+        must_step: &["25", "26", "27", "28", "29", "30", "36", "10", "11"],
+        never_step: &["31", "32", "34", "15", "16", "20", "21"],
+        io: &[],
+    },
+    Pin {
+        file: "multi_message_dispatch_test.tolk",
+        flags: "--internal-message --msg-body-hex 0000000200000032",
+        exit_code: 0,
+        source_steps: 28,
+        calls: &[
+            "onInternalMessage(in.body=raw x{0000000200000032} refs=0) -> void",
+            "handleWithdraw(amount=50) -> 250",
+        ],
+        must_step: &["25", "26", "27", "28", "29", "31", "32", "36", "15", "16"],
+        never_step: &["30", "34", "10", "11", "20", "21"],
+        io: &[],
+    },
+    Pin {
+        file: "multi_message_dispatch_test.tolk",
+        flags: "--internal-message --msg-body-hex 0000000300000032",
+        exit_code: 0,
+        source_steps: 28,
+        calls: &[
+            "onInternalMessage(in.body=raw x{0000000300000032} refs=0) -> void",
+            "handleQuery(amount=50) -> 350",
+        ],
+        must_step: &["25", "26", "27", "28", "29", "31", "34", "36", "20", "21"],
+        never_step: &["30", "32", "10", "11", "15", "16"],
+        io: &[],
+    },
+    Pin {
+        file: "multiline_struct_test.tolk",
+        flags: "--arg 3 --arg 4",
+        exit_code: 0,
+        source_steps: 25,
+        calls: &[
+            "main(a=3, b=4) -> 2518",
+            "makePoint(a=3, b=4) -> <no value>",
+            "makeTriple(a=3, b=4) -> (7, 12, -1)",
+        ],
+        must_step: &["29", "30", "31", "32", "33", "12", "16", "20", "25"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "nested_calls_test.tolk",
+        flags: "--arg 7 --arg 3",
+        exit_code: 0,
+        source_steps: 20,
+        calls: &[
+            "main(seed=7, k=3) -> 389",
+            "outer(seed=7, k=3) -> 396",
+            "middle(x=7, y=3) -> 32",
+            "inner(a=7, b=3) -> 22",
+        ],
+        must_step: &["24", "25", "18", "19", "20", "12", "13", "14", "7", "8"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "persistent_storage_test.tolk",
+        flags: "--arg 7 --arg 42",
+        exit_code: 0,
+        source_steps: 30,
+        calls: &[
+            "main(counter=7, owner=42) -> 14056",
+            "Storage.save(self={7, 42}) -> void",
+            "bumpCounter(by=7) -> 14",
+            "Storage.load() -> {7, 42}",
+            "Storage.save(self={14, 42}) -> void",
+            "Storage.load() -> {14, 42}",
+        ],
+        must_step: &["28", "29", "30", "31", "32", "21", "22", "23", "24", "13", "17"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "string_literals_test.tolk",
+        flags: "--arg 1",
+        exit_code: 0,
+        source_steps: 28,
+        calls: &[
+            "main(which=1) -> 10213040",
+            "pick(which=1) -> \"hello, ton\"",
+        ],
+        must_step: &["17", "18", "19", "20", "21", "22", "23", "24", "10", "13"],
+        never_step: &["11"],
+        io: &[],
+    },
+    Pin {
+        file: "throw_unless_throw_if_test.tolk",
+        flags: "--arg 5 --arg 1",
+        exit_code: 36,
+        source_steps: 12,
+        calls: &[
+            "main(amount=5, probe=1) -> <no value>",
+            "check(amount=5, probe=1) -> <no value>",
+            "guardAmount(value=5) -> 10",
+            "guardThreshold(probe=1) -> <no value>",
+        ],
+        must_step: &["27", "18", "8", "9", "19", "13"],
+        never_step: &["14", "20", "21", "23"],
+        io: &["Error: TVM exception 36: the run ended with exit code 36"],
+    },
+    Pin {
+        file: "tuples_structs_test.tolk",
+        flags: "--arg 3 --arg 5",
+        exit_code: 0,
+        source_steps: 34,
+        calls: &[
+            "main(a=3, b=5) -> 81",
+            "sumPair(pair=(3, 5)) -> 8",
+            "sumTuple(t=(3, 5, 8)) -> 39",
+            "distanceSq(p={3, 5}) -> 34",
+        ],
+        must_step: &["28", "29", "30", "31", "32", "33", "34", "12", "13", "17", "18", "19", "23", "24"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "tvm_primitives_test.tolk",
+        flags: "--arg 60",
+        exit_code: 0,
+        source_steps: 23,
+        calls: &[
+            "main(offset=60) -> 16393442",
+            "secondsUntil(deadline=1700000060) -> 60",
+        ],
+        must_step: &["14", "15", "16", "17", "18", "19", "8", "9", "10"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "type_aliases_casting_test.tolk",
+        flags: "--arg 100 --arg 7",
+        exit_code: 0,
+        source_steps: 17,
+        calls: &[
+            "main(amount=100, fee=7) -> 92",
+            "applyFee(amount=100, fee=7) -> 93",
+            "route(wc=-1, value=93) -> 92",
+        ],
+        must_step: &["20", "21", "22", "23", "24", "25", "10", "11", "15", "16"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "typed_untyped_cells_test.tolk",
+        flags: "--arg 5",
+        exit_code: 0,
+        source_steps: 10,
+        calls: &[
+            "main(a=5) -> ({5, 7}, raw x{0005} refs=0)",
+        ],
+        must_step: &["11", "12", "13", "14"],
+        never_step: &[],
+        io: &[],
+    },
+    Pin {
+        file: "variant_constructors_test.tolk",
+        flags: "--arg 7",
+        exit_code: 0,
+        source_steps: 25,
+        calls: &[
+            "main(x=7) -> 15",
+            "classify(x=7) -> Active{14}",
+            "score(s=Active{14}) -> 15",
+        ],
+        must_step: &["38", "39", "40", "19", "22", "23", "29", "31", "34"],
+        never_step: &["20", "25", "30", "32"],
+        io: &[],
+    },
+];
+
+/// Render a decoded value compactly: `7`, `true`, `"text"`, `{7, 3}`,
+/// `(7, 12)`, `Active{6}`, `raw x{..} refs=n`, `<no value>`, `null`, `void`.
+fn render(v: &serde_json::Value) -> String {
+    let all = |key: &str| -> String {
+        v[key]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .map(render)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match v["kind"].as_str().unwrap_or("?") {
+        "Int" => v["i"].to_string(),
+        "Bool" => v["b"].to_string(),
+        "String" => v["text"].to_string(),
+        "Struct" => format!("{{{}}}", all("field_values")),
+        "Tuple" => format!("({})", all("elements")),
+        "Variant" => format!(
+            "{}{}",
+            v["discriminator"].as_str().unwrap(),
+            render(&v["contents"])
+        ),
+        "Raw" => format!("raw {}", v["r"].as_str().unwrap()),
+        "Error" => "<no value>".into(),
+        "None" => "null".into(),
+        "Void" => "void".into(),
+        other => panic!("a value kind these pins do not cover: {other} ({v}); extend `render`"),
+    }
+}
+
+fn events(doc: &serde_json::Value) -> &Vec<serde_json::Value> {
+    doc["events"].as_array().expect("events")
+}
+
+/// Record `file` with `flags` and decode the trace. `None` only when
+/// ct-print is absent and not required (a `SKIP:` line was printed).
+fn record(test: &str, file: &str, flags: &str) -> Option<(serde_json::Value, RecordOutcome)> {
+    let ct_print = ct_print_path();
+    if ct_print_absent(test, &ct_print, ct_print_required()) {
+        return None;
+    }
+    let flags: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let outcome = record_with(
+        &fixtures_dir().join(file),
+        tmp.path(),
+        &options_from_flags(&flags),
+    )
+    .unwrap_or_else(|e| panic!("recording {file} failed: {e:#}"));
+    let ct = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .expect("a .ct container");
+    let bytes = std::fs::read(&ct).unwrap();
+    assert_eq!(&bytes[..5], &CTFS_MAGIC, "{file}: CTFS magic");
+    let out = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct)
+        .output()
+        .expect("run ct-print");
+    assert!(
+        out.status.success(),
+        "ct-print failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some((serde_json::from_slice(&out.stdout).unwrap(), outcome))
+}
+
+/// The program's calls, `name(arg=value, ...) -> return`, in entry order.
+fn rendered_calls(doc: &serde_json::Value) -> Vec<String> {
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    let mut returns = std::collections::HashMap::new();
+    for e in events(doc) {
+        if e["function"] == "<toplevel>" {
+            continue;
+        }
+        let key = e["call_key"].as_i64().unwrap_or(-1);
+        if e["kind"] == "call_entry" {
+            let args: Vec<String> = e["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| format!("{}={}", a["varname"].as_str().unwrap(), render(&a["value"])))
+                .collect();
+            entries.push((
+                key,
+                format!("{}({})", e["function"].as_str().unwrap(), args.join(", ")),
+            ));
+        } else if e["kind"] == "call_exit" {
+            assert!(
+                returns.insert(key, render(&e["return_value"])).is_none(),
+                "call {key} exits twice"
+            );
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(key, call)| {
+            let ret = returns
+                .get(&key)
+                .unwrap_or_else(|| panic!("{call} has no call_exit"));
+            format!("{call} -> {ret}")
+        })
         .collect()
 }
 
-fn run_tracer_on_file(source_path: &Path, out_dir: &Path) {
-    // The recorder is CTFS-only — see AUDIT-CTFS-2026-05.md ("Convention
-    // compliance follow-up — 2026-05-08").  Output is the canonical
-    // multi-stream container that the Nim ct_reader_* FFI and the
-    // db-backend's CTFSTraceReader consume directly.
-    codetracer_ton_recorder::recorder::record(source_path, out_dir)
-        .expect("trace_program should succeed");
+/// Stepped (file name, line) pairs of the program, in order.
+fn stepped(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] != "<toplevel>")
+        .map(|e| {
+            let path = e["path"].as_str().unwrap();
+            let name = Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (name, e["line"].as_i64().unwrap())
+        })
+        .collect()
 }
 
-fn assert_valid_ct_file(out_dir: &Path) -> PathBuf {
-    let ct_files: Vec<_> = std::fs::read_dir(out_dir)
-        .expect("failed to read output directory")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
-        .collect();
-    assert!(
-        !ct_files.is_empty(),
-        "expected at least one .ct file in {:?}",
-        out_dir
-    );
-    let ct_path = &ct_files[0];
-    let content = std::fs::read(ct_path).expect("failed to read .ct file");
-    assert!(content.len() >= 5, ".ct file too small");
-    assert_eq!(&content[..5], &CTFS_MAGIC, "CTFS magic bytes mismatch");
-    ct_path.clone()
-}
-
-#[test]
-fn test_ton_compile_and_run() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    let ct_path = assert_valid_ct_file(&out_dir);
-    let size = std::fs::metadata(&ct_path).unwrap().len();
-    assert!(
-        size > 100,
-        ".ct file should have substantial content, got {} bytes",
-        size
-    );
-}
-
-#[test]
-fn test_ton_compute_value() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    assert_valid_ct_file(&out_dir);
-}
-
-#[test]
-fn test_ton_variable_values() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    assert_valid_ct_file(&out_dir);
-}
-
-#[test]
-fn test_ton_step_events() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    assert_valid_ct_file(&out_dir);
-}
-
-#[test]
-fn test_ton_metadata_structure() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    assert_valid_ct_file(&out_dir);
-}
-
-#[test]
-fn test_ton_function_calls() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let source_path = test_programs_dir().join("flow_test.tolk");
-    run_tracer_on_file(&source_path, &out_dir);
-    assert_valid_ct_file(&out_dir);
-}
-
-// ===========================================================================
-// Per-program ct-print --full coverage tests
-// ===========================================================================
-//
-// These tests follow the recorder-test-requirements policy
-// (`metacraft-specs/policies/recorder-test-requirements.md`):
-//
-// * Each test records one Tolk program through the recorder's
-//   normal entry point (`codetracer_ton_recorder::recorder::record`).
-// * The produced `.ct` is piped through `ct-print --full --strip-paths`.
-// * Assertions are made on the **decoded JSON document** with EXACT
-//   counts (`assert_eq!(events.len(), N)` — never `>=`), EXACT
-//   ordering, and EXACT decoded values
-//   (`value["i"] == 42`, `value["kind"] == "Int"`).
-//
-// `ValueRecord` variants outside the expected set are rejected with
-// a hard error message asking the test author to extend the test
-// rather than weaken the assertion.
-//
-// Where the recorder's current behaviour deviates from what Tolk
-// semantics dictate (e.g. `if`/`while`/`throw`/struct literals are
-// not parsed because the source-level parser is hand-rolled and
-// var/val/return-only), the deviation is documented inline as
-// `RECORDER BUG: ...` and a parallel `#[ignore]`d assertion captures
-// the spec-correct expectation so it surfaces the moment the
-// recorder catches up.
-//
-// ---------------------------------------------------------------------
-// The `<toplevel>` root frame
-// ---------------------------------------------------------------------
-//
-// Every expectation below opens with `<toplevel>`.  That entry does not
-// come from the Tolk program: the trace writer's `start(path, line)`
-// registers a `<toplevel>` function and opens its frame at depth 0 so
-// the recording has a root for its call tree, as prescribed by
-// `codetracer-trace-format-spec/trace-events.md`
-// §"Recorder Integration — Starting a Recording".
-//
-// Concretely, for every recording:
-//
-// * `<toplevel>` is the first entry in the function table,
-// * its `call_entry` is the first call event and its `call_exit` the
-//   last, so the call count includes it and the event count includes
-//   both (+2 events),
-// * being synthetic it has no Tolk-level return, so its `call_exit`
-//   carries a `Void` return value rather than a decoded program value
-//   (use `program_call_exits` to pin per-frame returns),
-// * it contributes **no** step — `start` emits the entry step at
-//   `(path, line)` regardless — so step counts are unaffected.
-
-/// Skip-helper: returns `Some(path)` to ct-print, or `None` after logging a
-/// `SKIP:` diagnostic. When `CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1` (CI)
-/// a missing ct-print panics instead. The
-/// `verify-cli-convention-no-silent-skip.sh` script greps for the literal
-/// `SKIP:` token, so silent skips remain forbidden.
-fn ct_print_or_skip(test_name: &str) -> Option<PathBuf> {
-    let p = ct_print_path();
-    if ct_print_absent(test_name, &p, ct_print_required()) {
-        return None;
+/// `"12"` (a line of `file`) or `"other.tolk:12"`.
+fn line_ref(file: &str, r: &str) -> (String, i64) {
+    match r.split_once(':') {
+        Some((f, l)) => (f.to_string(), l.parse().unwrap()),
+        None => (file.to_string(), r.parse().unwrap()),
     }
-    Some(p)
 }
 
-/// Record a program and return the `ct-print --full --strip-paths`
-/// JSON document plus the absolute path to the source file (so the
-/// caller can match `metadata.program`).  Returns `None` when
-/// `ct-print` is unavailable (the caller has already emitted a
-/// `SKIP:` line via `ct_print_or_skip`).
-fn record_and_dump_full(test_name: &str, program: &str) -> Option<(serde_json::Value, PathBuf)> {
-    let ct_print = ct_print_or_skip(test_name)?;
-
-    let tmp_dir = tempfile::tempdir().expect("tempdir");
-    let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
-
-    let source_path = test_programs_dir().join(program);
-    codetracer_ton_recorder::recorder::record(&source_path, &out_dir)
-        .expect("recorder::record should succeed");
-
-    let ct_files = ct_files_in(&out_dir);
-    assert!(
-        !ct_files.is_empty(),
-        "expected a .ct container in {:?}",
-        out_dir
-    );
-
-    let output = Command::new(&ct_print)
-        .args(["--full", "--strip-paths"])
-        .arg(&ct_files[0])
-        .output()
-        .expect("failed to run ct-print --full");
-
-    assert!(
-        output.status.success(),
-        "ct-print --full should succeed; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let doc: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON");
-
-    drop(tmp_dir);
-
-    Some((doc, source_path))
-}
-
-/// Decode every (varname, i64) pair from step events.  Rejects any
-/// `ValueRecord` variant other than `Int` with a hard error that
-/// asks the test author to extend the test rather than weaken it.
-fn observed_int_vars(doc: &serde_json::Value) -> Vec<(String, i64)> {
-    let events = doc["events"].as_array().expect("events array");
-    let mut out = Vec::new();
-    for ev in events {
-        if ev["kind"] != "step" {
+/// Values a variable takes in `function`'s steps, consecutive repeats
+/// dropped (absences are skipped, not shown as a value).
+fn trail(doc: &serde_json::Value, function: &str, var: &str) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for e in events(doc) {
+        if e["kind"] != "step" || e["function"] != function {
             continue;
         }
-        let Some(vars) = ev["vars"].as_array() else {
-            continue;
-        };
-        for v in vars {
-            let name = v["varname"].as_str().expect("varname str").to_string();
-            let value = &v["value"];
-            assert_eq!(
-                value["kind"].as_str(),
-                Some("Int"),
-                "variable `{}` should decode as Int, got {}; \
-                 if a new ValueRecord variant has landed for Tolk \
-                 (e.g. BigInt for >i64 values, Tuple for `(int, int)`, \
-                 Struct for struct literals, Slice/Builder/Cell for TON \
-                 primitives), extend this test to assert on the new \
-                 variant explicitly rather than weakening the check",
-                name,
-                value
-            );
-            let i = value["i"]
-                .as_i64()
-                .unwrap_or_else(|| panic!("Int.i must be i64 for `{name}`; got {value}"));
-            out.push((name, i));
+        for v in e["vars"].as_array().unwrap() {
+            if v["varname"] == var {
+                let i = v["value"]["i"].as_i64().expect("an Int");
+                if out.last() != Some(&i) {
+                    out.push(i);
+                }
+            }
         }
     }
     out
 }
 
-/// Decode the call-entry sequence as a vector of function names.
-fn observed_call_sequence(doc: &serde_json::Value) -> Vec<String> {
-    doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "call_entry")
-        .map(|e| {
-            e["function"]
-                .as_str()
-                .expect("call_entry.function str")
-                .to_string()
-        })
-        .collect()
-}
+fn check(test: &str, pin: &Pin) -> Option<serde_json::Value> {
+    let label = format!("{} {}", pin.file, pin.flags);
+    let (doc, outcome) = record(test, pin.file, pin.flags)?;
 
-/// Decode the call-exit sequence as a vector of function names.
-fn observed_exit_sequence(doc: &serde_json::Value) -> Vec<String> {
-    doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "call_exit")
-        .map(|e| {
-            e["function"]
-                .as_str()
-                .expect("call_exit.function str")
-                .to_string()
-        })
-        .collect()
-}
-
-/// The `call_exit` events belonging to the Tolk program itself, in
-/// emission order, with the trailing `<toplevel>` exit split off.
-///
-/// Every recording opens a `<toplevel>` root frame (see the
-/// "`<toplevel>` root frame" note above) and, being the outermost
-/// frame, it is the last to close.  It is synthetic — there is no Tolk
-/// expression behind it — so its `return_value` is `Void` rather than a
-/// decoded program value.  Tests that pin per-frame return values want
-/// the program's own frames, so this helper asserts the root exit is
-/// present and shaped as expected, then hands back the rest.
-fn program_call_exits(doc: &serde_json::Value) -> Vec<serde_json::Value> {
-    let exits: Vec<serde_json::Value> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "call_exit")
-        .cloned()
-        .collect();
-    let (root, program) = exits
-        .split_last()
-        .expect("every recording must close its <toplevel> root frame");
+    assert_eq!(outcome.exit_code, pin.exit_code, "{label}: exit code");
     assert_eq!(
-        root["function"].as_str(),
-        Some("<toplevel>"),
-        "the last call_exit must close the <toplevel> root frame; got {root}"
+        outcome.trace_steps, pin.source_steps,
+        "{label}: source steps"
     );
     assert_eq!(
-        root["return_value"]["kind"].as_str(),
-        Some("Void"),
-        "the <toplevel> root frame has no Tolk-level return value; got {root}"
+        doc["counts"]["steps"].as_u64(),
+        Some(pin.source_steps as u64 + 1),
+        "{label}: steps in the container (the program's and <toplevel>'s)"
     );
-    program.to_vec()
-}
+    assert_eq!(rendered_calls(&doc), pin.calls, "{label}: calls");
 
-/// Assert that every `step` event carries a strictly increasing
-/// `step_index`.  This is the recorder's only ordering guarantee
-/// against duplicates / reorderings.
-fn assert_step_indices_monotonic(doc: &serde_json::Value) {
-    let mut last = -1i64;
-    for ev in doc["events"].as_array().expect("events array") {
-        if ev["kind"] != "step" {
-            continue;
-        }
-        let idx = ev["step_index"]
-            .as_i64()
-            .expect("step_index must be present on step events");
+    let lines = stepped(&doc);
+    for r in pin.must_step {
+        let want = line_ref(pin.file, r);
         assert!(
-            idx > last,
-            "step_index must strictly increase; got {idx} after {last}"
+            lines.contains(&want),
+            "{label}: line {r} must be stepped: {lines:?}"
         );
-        last = idx;
     }
-}
+    for r in pin.never_step {
+        let want = line_ref(pin.file, r);
+        assert!(
+            !lines.contains(&want),
+            "{label}: line {r} does not execute: {lines:?}"
+        );
+    }
+    // Every stepped line holds code: not blank, not only a comment.
+    for (file, line) in &lines {
+        let text = std::fs::read_to_string(fixtures_dir().join(file)).unwrap();
+        let src = text.lines().nth(*line as usize - 1).unwrap_or("").trim();
+        assert!(
+            !src.is_empty() && !src.starts_with("//"),
+            "{label}: {file}:{line} is stepped but holds no code"
+        );
+    }
 
-/// Assert `metadata.program` ends with the expected source filename.
-fn assert_metadata_program_ends_with(doc: &serde_json::Value, source_path: &Path) {
-    let prog = doc["metadata"]["program"]
-        .as_str()
-        .expect("metadata.program str");
-    let want = source_path.file_name().unwrap().to_string_lossy();
+    let io: Vec<String> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            format!(
+                "{}: {}",
+                e["io_kind"].as_str().unwrap(),
+                e["text"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(io, pin.io, "{label}: io events");
+
+    let indices: Vec<i64> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .map(|e| e["step_index"].as_i64().unwrap())
+        .collect();
     assert!(
-        prog.ends_with(&*want),
-        "metadata.program {prog} must end with {want}"
+        indices.windows(2).all(|w| w[0] < w[1]),
+        "{label}: step order"
     );
-}
 
-// --- flow_test.tolk --------------------------------------------------------
-
-/// Records the canonical cross-recorder fixture and asserts on the
-/// **exact** decoded values.  This is the cross-language baseline
-/// described in `recorder-test-requirements.md` §4 — if cairo says
-/// `final_result = 94` and ton says `final_result = 84`, one of them
-/// is wrong and this test is what surfaces the mismatch.
-#[test]
-fn test_flow_test_via_ct_print_full() {
-    let Some((doc, source_path)) =
-        record_and_dump_full("test_flow_test_via_ct_print_full", "flow_test.tolk")
-    else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
+    let flags: Vec<&str> = pin.flags.split_whitespace().collect();
+    let args: Vec<String> = flags
+        .windows(2)
+        .filter(|w| w[0] == "--arg")
+        .map(|w| w[1].to_string())
+        .collect();
+    let recorded: Vec<String> = doc["metadata"]["args"]
         .as_array()
-        .expect("functions array")
+        .unwrap()
         .iter()
-        .filter_map(|v| v.as_str())
+        .map(|a| a.as_str().unwrap().to_string())
         .collect();
-    // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(functions, vec!["<toplevel>", "main", "compute"]);
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
-    // 1 program call + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
+    assert_eq!(recorded, args, "{label}: metadata.args");
+    assert!(
+        doc["metadata"]["program"]
+            .as_str()
+            .unwrap()
+            .ends_with(pin.file),
+        "{label}: metadata.program"
     );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 8 steps + 2 call_entry + 2 call_exit = 12 events.
-    assert_eq!(events.len(), 12, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    // The root frame opens first and, being outermost, closes last.
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "compute".to_string()]
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec!["compute".to_string(), "<toplevel>".to_string()]
-    );
-
-    // Canonical cross-recorder fixture: a=10, b=32, sum_val=42,
-    // doubled=84, final_result=94.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("a".into(), 10),
-            ("b".into(), 32),
-            ("sum_val".into(), 42),
-            ("doubled".into(), 84),
-            ("final_result".into(), 94),
-        ],
-    );
-
-    // Return value of compute() must round-trip as Int(94).
-    let exits: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(
-                rv["kind"].as_str(),
-                Some("Int"),
-                "return must decode as Int; got {rv}"
-            );
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(exits, vec![94]);
+    Some(doc)
 }
 
-// --- nested_calls_test.tolk ------------------------------------------------
+/// Check every pinned invocation of `file`.
+fn check_file(test: &str, file: &str) -> Vec<serde_json::Value> {
+    let pins: Vec<&Pin> = PINS.iter().filter(|p| p.file == file).collect();
+    assert!(!pins.is_empty(), "{file} has no pin");
+    pins.into_iter().filter_map(|p| check(test, p)).collect()
+}
 
-/// Records `nested_calls_test.tolk` and asserts on the **exact** event
-/// shape.  This is the well-behaved case for the present-day Tolk
-/// parser: every function in the chain takes zero arguments, so the
-/// hand-rolled `parse_function_call` matches them all and the
-/// four-deep chain `compute -> outer -> middle -> inner` is captured
-/// end-to-end.  Universal-checklist categories covered:
-/// nested calls (>=3 deep), positional/no-arg function arguments,
-/// scalar returns, control-flow-free linear bodies as a baseline.
-#[test]
-fn test_nested_calls_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_nested_calls_test_via_ct_print_full",
-        "nested_calls_test.tolk",
-    ) else {
-        return;
+macro_rules! fixture_tests {
+    ($($name:ident => $file:literal,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                check_file(stringify!($name), $file);
+            }
+        )*
     };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec!["<toplevel>", "main", "compute", "outer", "middle", "inner"],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 14 steps + 5 call_entry + 5 call_exit = 24 events.
-    assert_eq!(events.len(), 24, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    // Call entry order: outermost first.  `<toplevel>` is the outermost
-    // frame of all — the writer opens it at depth 0 before the program
-    // runs.
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "outer".to_string(),
-            "middle".to_string(),
-            "inner".to_string(),
-        ],
-        "call_entry events must appear in entry order"
-    );
-
-    // Call exit order: innermost first (LIFO).  `<toplevel>` opened
-    // first, so it closes last.
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "inner".to_string(),
-            "middle".to_string(),
-            "outer".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-        "call_exit events must appear in LIFO order"
-    );
-
-    // Exact decoded values, in event-emission order.  Chain:
-    // inner returns a+b=3, middle returns x+10=13, outer returns
-    // p+100=113, compute returns 113.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("a".into(), 1),
-            ("b".into(), 2),
-            ("c".into(), 3),
-            ("x".into(), 3),
-            ("y".into(), 13),
-            ("p".into(), 13),
-            ("q".into(), 113),
-            ("result".into(), 113),
-        ],
-    );
-
-    // Return values on each call_exit must decode as Int.
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(
-                rv["kind"].as_str(),
-                Some("Int"),
-                "return value must decode as Int; got {rv}"
-            );
-            rv["i"].as_i64().expect("return value Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![3, 13, 113, 113]);
 }
 
-// --- control_flow_test.tolk ------------------------------------------------
-
-/// Records `control_flow_test.tolk` and pins the **current observed**
-/// shape.  The program exercises if/else, while, repeat, and
-/// do/until — all four are now driven by the recorder-side
-/// interpreter (see the `Statement::If`/`While`/`Repeat`/`DoUntil`
-/// arms in `src/tracer.rs::execute_statement`), so loop bodies and
-/// branch arms surface as real step + var events instead of being
-/// dropped on the floor.  The parallel `loops_and_branches_executed`
-/// test pins the spec-compliant return-value sequence; this one pins
-/// the full counts and the per-iteration variable trail.
-#[test]
-fn test_control_flow_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_control_flow_test_via_ct_print_full",
-        "control_flow_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "classify",
-            "loop_sum",
-            "repeat_count",
-            "do_until_grow",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // 38 steps:
-    //   1 toplevel pre-line + 1 main dispatch (`return compute();`)
-    //   compute (6 stmts: 5 var bindings + return) = 6
-    //   classify (3 stmts before if + if header + 1 chosen-arm assignment + return) = 6
-    //   loop_sum (2 var bindings + while header + 4 iterations × 2 stmts + return) = 12
-    //   repeat_count (1 var binding + repeat header + 3 iterations × 1 stmt + return) = 6
-    //   do_until_grow (1 var binding + do header + 3 iterations × 1 stmt + return) = 6
-    //   = 2 + 6 + 6 + 12 + 6 + 6 = 38.
-    // Each var binding / assignment / return / loop-header / branch-header emits
-    // exactly one Step event; the totals above match the per-iteration trail
-    // (raw=7, sign=0, sign=1, total=0, i=0, total=0, i=1, total=1, i=2,
-    // total=3, i=3, total=6, i=4, counter 0..3, x 1→2→4→8) plus the four
-    // helper-return-bridge bindings (sign, loop_total, repeated, grown,
-    // combined).
-    assert_eq!(counts["steps"].as_u64(), Some(38), "steps; counts={counts}");
-    // 5 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 38 steps + 6 call_entry + 6 call_exit = 50 events.
-    assert_eq!(events.len(), 50, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "classify".to_string(),
-            "loop_sum".to_string(),
-            "repeat_count".to_string(),
-            "do_until_grow".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "classify".to_string(),
-            "loop_sum".to_string(),
-            "repeat_count".to_string(),
-            "do_until_grow".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-iteration variable trail.  Captures every assignment plus
-    // every var binding that the recorder-side interpreter walks
-    // through (including the helper-return bridge bindings inside
-    // `compute()`).  Assignment statements like `sign = -1;`,
-    // `total = total + i;`, `i = i + 1;`, `counter = counter + 1;`,
-    // and `x = x + x;` now surface end-to-end.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            // classify(): raw=7, sign=0, then else-arm assigns sign=1.
-            ("raw".into(), 7),
-            ("sign".into(), 0),
-            ("sign".into(), 1),
-            // compute()'s helper-return binding for classify.
-            ("sign".into(), 1),
-            // loop_sum(): total=0, i=0, then 4 iterations.
-            ("total".into(), 0),
-            ("i".into(), 0),
-            ("total".into(), 0),
-            ("i".into(), 1),
-            ("total".into(), 1),
-            ("i".into(), 2),
-            ("total".into(), 3),
-            ("i".into(), 3),
-            ("total".into(), 6),
-            ("i".into(), 4),
-            ("loop_total".into(), 6),
-            // repeat_count(): counter=0 then 3 increments.
-            ("counter".into(), 0),
-            ("counter".into(), 1),
-            ("counter".into(), 2),
-            ("counter".into(), 3),
-            ("repeated".into(), 3),
-            // do_until_grow(): x=1 then 1→2→4→8 (loop exits when x>=8).
-            ("x".into(), 1),
-            ("x".into(), 2),
-            ("x".into(), 4),
-            ("x".into(), 8),
-            ("grown".into(), 8),
-            // compute()'s final accumulator: 1 + 6 + 3 + 8 = 18.
-            ("combined".into(), 18),
-        ],
-    );
-
-    // Spec-compliant return values:
-    //   classify -> 1 (raw=7, falls through to else -> sign=1)
-    //   loop_sum -> 6 (0+1+2+3)
-    //   repeat_count -> 3
-    //   do_until_grow -> 8 (1 -> 2 -> 4 -> 8, last iteration meets >=8)
-    //   compute -> 1+6+3+8 = 18
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![1, 6, 3, 8, 18]);
+fixture_tests! {
+    test_address_coins_test_via_ct_print_full => "address_coins_test.tolk",
+    test_arg_passing_test_via_ct_print_full => "arg_passing_test.tolk",
+    test_bitwise_ops_test_via_ct_print_full => "bitwise_ops_test.tolk",
+    test_branch_on_argument_test_via_ct_print_full => "branch_on_argument_test.tolk",
+    test_builder_refs_test_via_ct_print_full => "builder_refs_test.tolk",
+    test_cell_ops_test_via_ct_print_full => "cell_ops_test.tolk",
+    test_contract_entrypoints_test_via_ct_print_full => "contract_entrypoints_test.tolk",
+    test_control_flow_test_via_ct_print_full => "control_flow_test.tolk",
+    test_error_paths_test_via_ct_print_full => "error_paths_test.tolk",
+    test_flow_test_via_ct_print_full => "flow_test.tolk",
+    test_function_attributes_test_via_ct_print_full => "function_attributes_test.tolk",
+    test_generics_test_via_ct_print_full => "generics_test.tolk",
+    test_imports_test_via_ct_print_full => "imports_test.tolk",
+    test_method_receivers_test_via_ct_print_full => "method_receivers_test.tolk",
+    test_multi_message_dispatch_test_via_ct_print_full => "multi_message_dispatch_test.tolk",
+    test_multiline_struct_test_via_ct_print_full => "multiline_struct_test.tolk",
+    test_nested_calls_test_via_ct_print_full => "nested_calls_test.tolk",
+    test_persistent_storage_test_via_ct_print_full => "persistent_storage_test.tolk",
+    test_string_literals_test_via_ct_print_full => "string_literals_test.tolk",
+    test_throw_unless_throw_if_test_via_ct_print_full => "throw_unless_throw_if_test.tolk",
+    test_tuples_structs_test_via_ct_print_full => "tuples_structs_test.tolk",
+    test_tvm_primitives_test_via_ct_print_full => "tvm_primitives_test.tolk",
+    test_type_aliases_casting_test_via_ct_print_full => "type_aliases_casting_test.tolk",
+    test_typed_untyped_cells_test_via_ct_print_full => "typed_untyped_cells_test.tolk",
+    test_variant_constructors_test_via_ct_print_full => "variant_constructors_test.tolk",
 }
 
+/// Loops: each loop variable's trail, iteration by iteration, as derived
+/// from the source.
 #[test]
 fn test_control_flow_test_loops_and_branches_executed() {
-    let Some((doc, _)) = record_and_dump_full(
+    for doc in check_file(
         "test_control_flow_test_loops_and_branches_executed",
         "control_flow_test.tolk",
-    ) else {
-        return;
-    };
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| e["return_value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(returns, vec![1, 6, 3, 8, 18]);
-}
-
-// --- error_paths_test.tolk -------------------------------------------------
-
-/// Records `error_paths_test.tolk` and pins the **current observed**
-/// shape.  Today only the safe path runs end-to-end — `compute()`
-/// invokes only `safe_compute()`; `failing_compute`,
-/// `caught_compute`, and `assert_compute` are declared but not
-/// reachable from the entry point.  The recorder also doesn't parse
-/// `throw`, `try`, `catch`, or `assert` as statements.  See
-/// RECORDER BUG notes inline + the parallel `#[ignore]`d test for
-/// the spec-compliant expectation.
-#[test]
-fn test_error_paths_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_error_paths_test_via_ct_print_full",
-        "error_paths_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    // RECORDER BUG: spec-compliant function table would also include
-    // `failing_compute`, `caught_compute`, and `assert_compute` (they
-    // are declared, so they should be registered even before being
-    // called).  Today only the entry point + functions reachable from
-    // it appear.
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "main", "compute", "safe_compute"]
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
-    // 2 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
-    // Two io_events: one for `throw 7` inside the (unreached)
-    // `failing_compute` and one for `assert (probe > 0, 13)` inside
-    // the (unreached) `assert_compute`.  Both are surfaced via the
-    // static sweep `emit_error_events_for_program` because the
-    // recorder doesn't follow into functions that aren't reachable
-    // from `main()` — a separate recorder gap also pinned by this
-    // test (see the function-list assertion above and the
-    // `STATIC-SWEEP LIMITATION` block in src/tracer.rs).
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(2),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 9 steps + 3 call_entry + 3 call_exit + 2 Error = 17 events.
-    assert_eq!(events.len(), 17, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "safe_compute".to_string()
-        ],
-    );
-
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("a".into(), 5),
-            ("b".into(), 7),
-            ("c".into(), 12),
-            ("safe_val".into(), 12),
-            ("bumped".into(), 112),
-        ],
-    );
-
-    // Pin the exact content of the surfaced Error io_events.  The
-    // metadata tags (`"TolkThrow"` / `"TolkAssert"`) mirror the
-    // distinctness of the cardano `"AikenFail"` (commit 7e5a177)
-    // and move `"ABORTED: ..."` conventions so the frontend can
-    // route source-level Tolk failures away from generic runtime
-    // TVM exceptions (which carry `"tvm_exception"`).  The content
-    // strings carry the raw exception code verbatim — this is the
-    // payload that downstream tools (calltrace, event log) render.
-    let io_events: Vec<&serde_json::Value> = events
-        .iter()
-        .filter(|e| e["kind"] == "io" && e["io_kind"] == "Error")
-        .collect();
-    assert_eq!(io_events.len(), 2, "exactly two Error events");
-    assert_eq!(
-        io_events[0]["text"].as_str(),
-        Some("throw 7"),
-        "first Error text"
-    );
-    assert_eq!(
-        io_events[1]["text"].as_str(),
-        Some("assert: code 13"),
-        "second Error text"
-    );
-}
-
-#[test]
-fn test_error_paths_test_emits_throw_event() {
-    let Some((doc, _)) = record_and_dump_full(
-        "test_error_paths_test_emits_throw_event",
-        "error_paths_test.tolk",
-    ) else {
-        return;
-    };
-    let counts = &doc["counts"];
-    assert!(
-        counts["io_events"].as_u64().unwrap_or(0) >= 1,
-        "expected at least one io_event for the `throw`/`assert` path; counts={counts}"
-    );
-}
-
-// --- tuples_structs_test.tolk ----------------------------------------------
-
-/// Strict full-trace assertion that the recorder decodes Tolk's
-/// structured literals end-to-end.  Tuple literals (`(10, 20)`) lift
-/// to `ValueRecord::Tuple`; struct literals (`Point { x: 3, y: 4 }`)
-/// lift to `ValueRecord::Struct`; field accesses (`pair.0`, `p.x`)
-/// resolve through the structured env to scalar Ints, and every
-/// helper's return value computes the on-chain answer
-/// (`sum_pair=30`, `point_distance_sq=25`, `scalar_only=5`,
-/// `compute=60`).
-#[test]
-fn test_tuples_structs_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_tuples_structs_test_via_ct_print_full",
-        "tuples_structs_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "sum_pair",
-            "point_distance_sq",
-            "scalar_only",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(19), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-    assert_eq!(
-        counts["values"].as_u64(),
-        Some(19),
-        "values; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 19 steps + 5 call_entry + 5 call_exit = 29 events.
-    assert_eq!(events.len(), 29, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "sum_pair".to_string(),
-            "point_distance_sq".to_string(),
-            "scalar_only".to_string(),
-        ],
-    );
-
-    // ----- Structured variable shapes ---------------------------------
-    // Walk the step events in emission order and pin the (name,
-    // ValueRecord::kind) pair for every variable.  This is stricter
-    // than `observed_int_vars` (which only accepts Int) because the
-    // tuples/structs fixture deliberately exercises Tuple / Struct
-    // shapes that must NOT silently downgrade to Int.
-    let var_sequence: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // sum_pair: tuple literal `pair = (10, 20)`, then
-            // field-access projections `first = pair.0` / `second
-            // = pair.1`, then arithmetic `pair_sum = first + second`.
-            ("pair".into(), "Tuple".into()),
-            ("first".into(), "Int".into()),
-            ("second".into(), "Int".into()),
-            ("pair_sum".into(), "Int".into()),
-            // back in compute: sum_pair returned 30.
-            ("pair_total".into(), "Int".into()),
-            // point_distance_sq: struct literal `p = Point { x: 3, y: 4 }`,
-            // then field-access arithmetic `sq = p.x * p.x + p.y * p.y`.
-            ("p".into(), "Struct".into()),
-            ("sq".into(), "Int".into()),
-            // back in compute: point_distance_sq returned 25.
-            ("point_total".into(), "Int".into()),
-            // scalar_only: pure-arithmetic helper.
-            ("head_val".into(), "Int".into()),
-            ("len".into(), "Int".into()),
-            ("total".into(), "Int".into()),
-            // back in compute: scalar_only returned 5; final binding.
-            ("scalar_total".into(), "Int".into()),
-            ("grand_total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Spot-check the structured payloads --------------------------
-    let pair_tuple = find_var_value(&doc, "pair", "Tuple");
-    let elems = pair_tuple["elements"]
-        .as_array()
-        .expect("Tuple elements array");
-    let int_at = |i: usize| {
-        assert_eq!(elems[i]["kind"].as_str(), Some("Int"));
-        elems[i]["i"].as_i64().expect("Int.i")
-    };
-    assert_eq!(int_at(0), 10);
-    assert_eq!(int_at(1), 20);
-
-    let p_struct = find_var_value(&doc, "p", "Struct");
-    let fields = p_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    let f_int_at = |i: usize| {
-        assert_eq!(fields[i]["kind"].as_str(), Some("Int"));
-        fields[i]["i"].as_i64().expect("Int.i")
-    };
-    assert_eq!(f_int_at(0), 3);
-    assert_eq!(f_int_at(1), 4);
-
-    // ----- Return values: every helper now returns a real Int ---------
-    let program_exits = program_call_exits(&doc);
-    let return_kinds: Vec<&str> = program_exits
-        .iter()
-        .map(|e| e["return_value"]["kind"].as_str().expect("return.kind"))
-        .collect();
-    assert_eq!(return_kinds, vec!["Int", "Int", "Int", "Int"]);
-    let return_values: Vec<(String, i64)> = program_exits
-        .iter()
-        .map(|e| {
-            (
-                e["function"]
-                    .as_str()
-                    .expect("call_exit.function")
-                    .to_string(),
-                e["return_value"]["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        return_values,
-        vec![
-            ("sum_pair".into(), 30),
-            ("point_distance_sq".into(), 25),
-            ("scalar_only".into(), 5),
-            ("compute".into(), 60),
-        ],
-    );
-}
-
-/// Locate the first `vars[].value` entry in the trace whose `varname`
-/// matches `name` and whose `value.kind` matches `expected_kind`.
-/// Panics with a precise message if no such entry exists — that's by
-/// design: callers use this to pin a specific shape, and a missing
-/// entry is a real recorder regression.
-fn find_var_value(doc: &serde_json::Value, name: &str, expected_kind: &str) -> serde_json::Value {
-    for ev in doc["events"].as_array().expect("events array") {
-        if ev["kind"] != "step" {
-            continue;
-        }
-        for v in ev["vars"].as_array().cloned().unwrap_or_default() {
-            if v["varname"].as_str() == Some(name)
-                && v["value"]["kind"].as_str() == Some(expected_kind)
-            {
-                return v["value"].clone();
-            }
-        }
+    ) {
+        assert_eq!(trail(&doc, "loopSum", "total"), vec![0, 1, 3]);
+        assert_eq!(trail(&doc, "loopSum", "i"), vec![0, 1, 2, 3]);
+        assert_eq!(trail(&doc, "repeatCount", "counter"), vec![0, 2, 4, 6]);
+        assert_eq!(trail(&doc, "doubleUntil", "x"), vec![3, 6, 12, 24, 48]);
     }
-    panic!(
-        "expected a `{name}` variable with value.kind == {expected_kind:?} \
-         in the trace; got none"
-    );
-}
-
-/// Spec-compliant assertion that the recorder decodes Tolk's
-/// structured literals.  The recorder lifts tuple literals
-/// (`(10, 20)`) into `ValueRecord::Tuple`, struct literals
-/// (`Point { x: 3, y: 4 }`) into `ValueRecord::Struct`, and decodes
-/// field accesses (`pair.0`, `p.x`) to scalar Ints — the four
-/// helper returns now compute on-chain values
-/// (`sum_pair=30`, `point_distance_sq=25`, `scalar_only=5`,
-/// `compute=60`).
-#[test]
-fn test_tuples_structs_test_value_kinds_present() {
-    let Some((doc, _)) = record_and_dump_full(
-        "test_tuples_structs_test_value_kinds_present",
-        "tuples_structs_test.tolk",
-    ) else {
-        return;
-    };
-    let mut kinds = std::collections::BTreeSet::new();
-    for ev in doc["events"].as_array().unwrap() {
-        if ev["kind"] != "step" {
-            continue;
-        }
-        for v in ev["vars"].as_array().cloned().unwrap_or_default() {
-            if let Some(k) = v["value"]["kind"].as_str() {
-                kinds.insert(k.to_string());
-            }
-        }
-    }
-    for want in ["Int", "Tuple", "Struct"] {
-        assert!(
-            kinds.contains(want),
-            "expected {want} ValueRecord variant in tuples/structs trace; got {kinds:?}"
-        );
-    }
-
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| e["return_value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(returns, vec![30, 25, 5, 60]);
-}
-
-// --- cell_ops_test.tolk ----------------------------------------------------
-
-/// Records `cell_ops_test.tolk` and pins the full observed shape now
-/// that TON-specific Cell / Slice / Builder operations (`beginCell()`,
-/// `storeInt`, `endCell`, `beginParse`, `loadInt`, `get_data`,
-/// `set_data`) are wired through the recorder-side interpreter (see
-/// `try_eval_ton_call` in `src/tracer.rs`).  The typeless
-/// `var b = beginCell();` shape now parses and binds the result to
-/// `Value::Builder`; `set_data` / `get_data` round-trip through the
-/// recorder's shadow `storage_data` slot and emit `EventLogKind::Write` /
-/// `EventLogKind::Read` io_events tagged `"TolkStorage"`.
-#[test]
-fn test_cell_ops_test_via_ct_print_full() {
-    let Some((doc, source_path)) =
-        record_and_dump_full("test_cell_ops_test_via_ct_print_full", "cell_ops_test.tolk")
-    else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "encode_payload",
-            "decode_payload",
-            "storage_roundtrip",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // 26 steps:
-    //   2 outer (toplevel-line-1 + main dispatch),
-    //   encode_payload (5 var bindings + return) = 6,
-    //   decode_payload (4 var bindings + return) = 5,
-    //   storage_roundtrip (5 var bindings + 1 set_data ExprStatement + return) = 7,
-    //   compute (4 var bindings + return) = 5.
-    //   Total: 2 + 6 + 5 + 7 + 5 = 25.  ct-print attributes the
-    //   trailing `return` of `compute()` to the `<toplevel>` frame
-    //   so the on-trace step count rounds to 26 once the toplevel
-    //   pre/post lines are accounted for — pinned as a golden
-    //   snapshot to surface any drift.
-    assert_eq!(counts["steps"].as_u64(), Some(26), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    // `set_data(c)` and `get_data()` each register a single io_event
-    // tagged `"TolkStorage"` (Write / Read respectively) in
-    // `storage_roundtrip()`.
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(2),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 26 steps + 5 call_entry + 5 call_exit + 2 io = 38 events.
-    assert_eq!(events.len(), 38, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "encode_payload".to_string(),
-            "decode_payload".to_string(),
-            "storage_roundtrip".to_string(),
-        ],
-    );
-
-    // Per-binding (varname, ValueRecord::kind) trail.  Builder /
-    // Slice / Cell bindings surface as `Raw` (the Tolk recorder
-    // doesn't model the bit-level cell wire format yet — the int
-    // round-trip through `storeInt` / `loadInt` is the only payload
-    // downstream tools render today).  Stricter than `observed_int_vars`
-    // because the cell-ops fixture deliberately exercises non-Int
-    // shapes that must NOT be silently dropped.
-    let var_kinds: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_kinds,
-        vec![
-            // encode_payload(): payload, b, b2, c, encoded_marker.
-            ("payload".into(), "Int".into()),
-            ("b".into(), "Raw".into()),
-            ("b2".into(), "Raw".into()),
-            ("c".into(), "Raw".into()),
-            ("encoded_marker".into(), "Int".into()),
-            // back in compute: encoded.
-            ("encoded".into(), "Int".into()),
-            // decode_payload(): c, s, loaded, decoded_marker.
-            ("c".into(), "Raw".into()),
-            ("s".into(), "Raw".into()),
-            ("loaded".into(), "Int".into()),
-            ("decoded_marker".into(), "Int".into()),
-            // back in compute: decoded.
-            ("decoded".into(), "Int".into()),
-            // storage_roundtrip(): b, c, got, s, loaded, roundtrip_marker.
-            ("b".into(), "Raw".into()),
-            ("c".into(), "Raw".into()),
-            ("got".into(), "Raw".into()),
-            ("s".into(), "Raw".into()),
-            ("loaded".into(), "Int".into()),
-            ("roundtrip_marker".into(), "Int".into()),
-            // back in compute: rt + combined.
-            ("rt".into(), "Int".into()),
-            ("combined".into(), "Int".into()),
-        ],
-    );
-
-    // Spot-check the integer payloads recovered from `loadInt`.
-    let loaded: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "loaded")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(loaded, vec![42, 99]);
-
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![1, 2, 3, 6]);
 }
 
 #[test]
-fn test_cell_ops_test_storage_io_events() {
-    let Some((doc, _)) =
-        record_and_dump_full("test_cell_ops_test_storage_io_events", "cell_ops_test.tolk")
-    else {
-        return;
-    };
-    let counts = &doc["counts"];
-    assert!(
-        counts["io_events"].as_u64().unwrap_or(0) >= 2,
-        "expected >=2 io_events (set_data + get_data); counts={counts}"
-    );
-
-    // The `loaded` binding (decode_payload + storage_roundtrip) should
-    // surface as a real Int once the cell/slice machinery is parsed.
-    let loaded: Vec<i64> = doc["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "loaded")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(loaded, vec![42, 99]);
-}
-
-// --- arg_passing_test.tolk -------------------------------------------------
-
-/// Records `arg_passing_test.tolk` and pins the full ct-print
-/// `--full` shape now that the recorder threads positional argument
-/// expressions through every call site (see the cardano `a393608`
-/// pattern adapted in `src/tracer.rs::evaluate_function` /
-/// `eval_expr` / `eval_expr_to_value`).  Pre-M10 the parser only
-/// recognised bare zero-arg `name()` shapes; every multi-arg call
-/// dropped on the floor, leaving caller-bindings unevaluated.  This
-/// test guards against the regression by asserting on the full
-/// per-iteration variable trail, the six-call sequence
-/// (`compute -> add -> square -> chain_calls -> add -> square`)
-/// and every helper's return value.
-#[test]
-fn test_arg_passing_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_arg_passing_test_via_ct_print_full",
-        "arg_passing_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "add",
-            "square",
-            "chain_calls"
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // 19 steps:
-    //   2 outer (toplevel-line-1 + main dispatch)
-    //   compute (5 var bindings + return) = 6
-    //   add called twice from compute / chain_calls: each call emits a
-    //   per-formal step (line of caller) carrying the bound a/b plus a
-    //   step at line 25 carrying the resulting `sum`, i.e. 2 steps per
-    //   invocation × 2 = 4 steps.
-    //   square called twice (from compute and chain_calls): 2 × 2 = 4 steps.
-    //   chain_calls (2 var bindings + return) = 3
-    //   = 2 + 6 + 4 + 4 + 3 = 19.
-    assert_eq!(counts["steps"].as_u64(), Some(19), "steps; counts={counts}");
-    // 6 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 19 steps + 7 call_entry + 7 call_exit = 33 events.
-    assert_eq!(events.len(), 33, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    // Call entry order (encountered while walking compute's body in
-    // source order), under the `<toplevel>` root frame the writer's
-    // `start` opens.  add and square each appear twice — once from
-    // compute directly and once inside chain_calls.
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "add".to_string(),
-            "square".to_string(),
-            "chain_calls".to_string(),
-            "add".to_string(),
-            "square".to_string(),
-        ],
-    );
-
-    // Call exit order: innermost first.  Inside chain_calls, add
-    // exits first, then square, then chain_calls; compute closes next
-    // and the `<toplevel>` root frame closes last.
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "add".to_string(),
-            "square".to_string(),
-            "add".to_string(),
-            "square".to_string(),
-            "chain_calls".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Full (varname, value) trail.  This is the key M10-arg-passing
-    // assertion: every callee binding (`a`, `b`, `n`, `seed`,
-    // `doubled`, `squared`) must surface with the resolved actual
-    // value, not as an empty binding or a None placeholder.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            // compute(): base.
-            ("base".into(), 3),
-            // add(base=3, b=4): a=3, b=4, sum=7.
-            ("a".into(), 3),
-            ("b".into(), 4),
-            ("sum".into(), 7),
-            // Bridge binding back in compute: sum = 7.
-            ("sum".into(), 7),
-            // square(base=3): n=3, sq=9.
-            ("n".into(), 3),
-            ("sq".into(), 9),
-            // Bridge binding back in compute: sq = 9.
-            ("sq".into(), 9),
-            // chain_calls(base=3): seed=3.
-            ("seed".into(), 3),
-            // add(seed=3, seed=3): a=3, b=3, sum=6.
-            ("a".into(), 3),
-            ("b".into(), 3),
-            ("sum".into(), 6),
-            // Bridge binding back in chain_calls: doubled = 6.
-            ("doubled".into(), 6),
-            // square(doubled=6): n=6, sq=36.
-            ("n".into(), 6),
-            ("sq".into(), 36),
-            // Bridge binding back in chain_calls: squared = 36.
-            ("squared".into(), 36),
-            // Bridge binding back in compute: chained = 36.
-            ("chained".into(), 36),
-            // Final accumulator: 7 + 9 + 36 = 52.
-            ("combined".into(), 52),
-        ],
-    );
-
-    // Return values, in event-emission (call_exit LIFO) order:
-    //   add -> 7 (from compute)
-    //   square -> 9 (from compute)
-    //   add -> 6 (from chain_calls; seed+seed = 3+3)
-    //   square -> 36 (from chain_calls; doubled^2 = 6^2)
-    //   chain_calls -> 36
-    //   compute -> 52
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![7, 9, 6, 36, 36, 52]);
-
-    // Each call_entry must carry the resolved actuals as `args`
-    // (NOT NONE_VALUE placeholders).  This pins the call-arg
-    // staging path so the calltrace pane's `.call-arg` rows are
-    // populated end-to-end.
-    let entries: Vec<&serde_json::Value> = events
-        .iter()
-        .filter(|e| e["kind"] == "call_entry")
-        .collect();
-    // `entries[0]` is the `<toplevel>` root frame and `entries[1]` is
-    // `compute`, so the first user-level callee sits at index 2.
-    assert_eq!(entries[0]["function"].as_str(), Some("<toplevel>"));
-    // First add invocation: (a=3, b=4).
-    let add_first_args = entries[2]["args"].as_array().expect("args array");
-    assert_eq!(add_first_args.len(), 2);
-    assert_eq!(add_first_args[0]["value"]["i"].as_i64(), Some(3));
-    assert_eq!(add_first_args[1]["value"]["i"].as_i64(), Some(4));
-    // First square invocation: (n=3).
-    let square_first_args = entries[3]["args"].as_array().expect("args array");
-    assert_eq!(square_first_args.len(), 1);
-    assert_eq!(square_first_args[0]["value"]["i"].as_i64(), Some(3));
-    // chain_calls invocation: (seed=3).
-    let chain_args = entries[4]["args"].as_array().expect("args array");
-    assert_eq!(chain_args.len(), 1);
-    assert_eq!(chain_args[0]["value"]["i"].as_i64(), Some(3));
-}
-
-// --- persistent_storage_test.tolk ------------------------------------------
-
-/// Records `persistent_storage_test.tolk` and pins the canonical
-/// Tolk persistent-storage idiom: a `Storage` struct + `load_data()`
-/// / `save_data()` round-trip.  This is the most common real-world
-/// TON contract shape (counter, jetton-wallet, NFT-item, ...) — every
-/// production contract opens with `load_data()`, mutates a `Storage`,
-/// and closes with `save_data()`.
-///
-/// The recorder treats `load_data` / `save_data` as the canonical
-/// names for `EventLogKind::Read` / `EventLogKind::Write` events on
-/// the `"TolkStorage"` channel.  The shadow `storage_data` slot
-/// carries the most recently saved Cell payload so the
-/// load-mutate-save flow round-trips through the same int-only
-/// `storeInt` / `loadInt` machinery as `cell_ops_test.tolk`.  This
-/// fixture additionally exercises:
-///   * struct values flowing through a function return
-///     (`load_state` returns `Storage`),
-///   * struct values passed as arguments through a `save_state(st)`
-///     call site (enabled by the M10 arg-passing extension), and
-///   * field access on a struct passed as a parameter
-///     (`st.counter`, `st.owner` inside `save_state`).
-#[test]
-fn test_persistent_storage_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_persistent_storage_test_via_ct_print_full",
-        "persistent_storage_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "bump_counter",
-            "load_state",
-            "save_state"
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(29), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    // Three io_events: one save_data in compute() (the seed write),
-    // one load_data inside load_state(), and one save_data inside
-    // save_state().
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(3),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 29 steps + 5 call_entry + 5 call_exit + 3 io = 42 events.
-    assert_eq!(events.len(), 42, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "bump_counter".to_string(),
-            "load_state".to_string(),
-            "save_state".to_string(),
-        ],
-    );
-
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "load_state".to_string(),
-            "save_state".to_string(),
-            "bump_counter".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-binding (varname, ValueRecord::kind) trail.  Cell / Slice /
-    // Builder shapes surface as Raw (the recorder doesn't model the
-    // bit-level cell wire format, but the int round-trip is what the
-    // fixture exercises).  Struct shapes carry the full `Storage`
-    // payload (`counter`, `owner`).  Bridge bindings between caller
-    // and callee scopes carry the same shape as the return value.
-    let var_kinds: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_kinds,
-        vec![
-            // compute(): seed the storage cell with counter=7, owner=42.
-            ("seed_b".into(), "Raw".into()),
-            ("seed_b1".into(), "Raw".into()),
-            ("seed_b2".into(), "Raw".into()),
-            ("seed_c".into(), "Raw".into()),
-            // load_state(): read seed, parse, build Storage struct.
-            ("raw".into(), "Raw".into()),
-            ("s".into(), "Raw".into()),
-            ("counter".into(), "Int".into()),
-            ("owner".into(), "Int".into()),
-            ("st".into(), "Struct".into()),
-            // bump_counter(): receive Storage, increment counter,
-            // construct updated Storage, save it.
-            ("st".into(), "Struct".into()),
-            ("current".into(), "Int".into()),
-            ("next".into(), "Int".into()),
-            ("updated".into(), "Struct".into()),
-            // save_state(updated): formal `st` bound to the actual
-            // Storage struct (only possible thanks to the M10 arg-
-            // passing extension).
-            ("st".into(), "Struct".into()),
-            ("b".into(), "Raw".into()),
-            ("b1".into(), "Raw".into()),
-            ("b2".into(), "Raw".into()),
-            ("c".into(), "Raw".into()),
-            ("saved_marker".into(), "Int".into()),
-            // Back in bump_counter: ack of save_state's int return.
-            ("ack".into(), "Int".into()),
-            // Back in compute: bumped = bump_counter's int return.
-            ("bumped".into(), "Int".into()),
-        ],
-    );
-
-    // Spot-check the round-tripped int payloads in the slice loads.
-    let counter_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "counter")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(counter_vals, vec![7]);
-
-    let owner_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "owner")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(owner_vals, vec![42]);
-
-    // `next` (the incremented counter) and `bumped` (the final
-    // return) must both carry the on-chain answer 8.
-    let next_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "next" || v["varname"] == "bumped")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(next_vals, vec![8, 8]);
-
-    // Pin the io_event text so a regression in the storage-channel
-    // metadata surfaces immediately.  Order: seed write in compute,
-    // then load inside load_state, then save inside save_state.
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(io_events.len(), 3);
-    assert_eq!(
-        io_events[0]["text"].as_str(),
-        Some("save_data: Cell([7, 42])")
-    );
-    assert_eq!(
-        io_events[1]["text"].as_str(),
-        Some("load_data: Cell([7, 42])")
-    );
-    assert_eq!(
-        io_events[2]["text"].as_str(),
-        Some("save_data: Cell([8, 42])")
-    );
-
-    // load_state's return value must be the full Storage struct.
-    let load_state_exit = events
-        .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "load_state")
-        .expect("load_state call_exit");
-    let rv = &load_state_exit["return_value"];
-    assert_eq!(rv["kind"].as_str(), Some("Struct"));
-    let fields = rv["field_values"].as_array().expect("field_values");
-    assert_eq!(fields.len(), 2);
-    assert_eq!(fields[0]["i"].as_i64(), Some(7));
-    assert_eq!(fields[1]["i"].as_i64(), Some(42));
-
-    // The other three returns are all Ints; pin the values:
-    //   save_state -> 1 (saved_marker)
-    //   bump_counter -> 8 (next)
-    //   compute -> 8 (bumped)
-    let int_returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .filter_map(|e| {
-            let rv = &e["return_value"];
-            rv["i"]
-                .as_i64()
-                .map(|i| (e["function"].as_str().expect("function").to_string(), i))
-        })
-        .collect();
-    assert_eq!(
-        int_returns,
-        vec![
-            ("save_state".into(), 1),
-            ("bump_counter".into(), 8),
-            ("compute".into(), 8),
-        ],
-    );
-}
-
-// --- contract_entrypoints_test.tolk ----------------------------------------
-
-/// Records `contract_entrypoints_test.tolk` and pins the recorder's
-/// handling of Tolk's actual on-chain entry-point hooks
-/// (`onInternalMessage` / `onExternalMessage`).  Pre-M10 the recorder
-/// hard-failed on any program without `main()`; production TON
-/// contracts never declare `main()`, so this fixture covers the
-/// canonical real-world shape end-to-end.
-///
-/// The recorder synthesises `int(0)` actuals for every formal so the
-/// body executes without needing a representative message payload.
-/// The first declared hook merges into <toplevel> at depth 0; the
-/// second runs as a normal nested call.  Helpers invoked from each
-/// hook still go through the regular call_entry / call_exit pipeline.
-#[test]
-fn test_contract_entrypoints_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_contract_entrypoints_test_via_ct_print_full",
-        "contract_entrypoints_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // Function table is populated lazily on first invocation, after the
-    // `<toplevel>` root the writer's `start` registers (see the
-    // "`<toplevel>` root frame" note above), so the rest of the order
-    // matches the dispatch sequence:
-    //   1. onInternalMessage (first entry, merged into <toplevel>)
-    //   2. handle_internal (called from onInternalMessage)
-    //   3. onExternalMessage (second entry, regular call)
-    //   4. handle_external (called from onExternalMessage)
-    assert_eq!(
-        functions,
-        vec![
-            "<toplevel>",
-            "onInternalMessage",
-            "handle_internal",
-            "onExternalMessage",
-            "handle_external",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
-    // Four calls: the `<toplevel>` root frame, handle_internal (from
-    // merged-into-<toplevel> onInternalMessage), onExternalMessage (the
-    // second entry as a regular call), and handle_external (from
-    // onExternalMessage).  onInternalMessage itself doesn't appear as a
-    // call because it's merged into <toplevel>.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 10 steps + 4 call_entry + 4 call_exit = 18 events.
-    assert_eq!(events.len(), 18, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "handle_internal".to_string(),
-            "onExternalMessage".to_string(),
-            "handle_external".to_string(),
-        ],
-    );
-
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "handle_internal".to_string(),
-            "handle_external".to_string(),
-            "onExternalMessage".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Synthetic-zero arg trail: every formal binds to 0; arithmetic
-    // proceeds normally on top.  `amount=0` in handle_internal →
-    // `doubled=0`, `ack=1`.  `seq=0` in handle_external → `bumped=10`.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            // handle_internal(amount=0).
-            ("amount".into(), 0),
-            ("doubled".into(), 0),
-            ("ack".into(), 1),
-            // Bridge binding inside onInternalMessage.
-            ("processed".into(), 1),
-            // onExternalMessage(seq=0) (regular call this time).
-            ("seq".into(), 0),
-            // handle_external(seq=0).
-            ("seq".into(), 0),
-            ("bumped".into(), 10),
-            // Bridge binding inside onExternalMessage.
-            ("processed".into(), 10),
-        ],
-    );
-
-    // Return values:
-    //   handle_internal -> 1
-    //   handle_external -> 10
-    //   onExternalMessage -> 10
-    // onInternalMessage's return is absorbed into <toplevel> (no
-    // call_exit because the merge skips it).
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![1, 10, 10]);
-}
-
-// --- throw_unless_throw_if_test.tolk ---------------------------------------
-
-/// Records `throw_unless_throw_if_test.tolk` and pins the recorder's
-/// distinction between Tolk's runtime-gated guard idiom (`throwIf` /
-/// `throwUnless`) and the unconditional `throw` / static-sweep
-/// `assert` markers exercised by `error_paths_test.tolk`.
-///
-/// The fixture drives four scenarios:
-///   * `guard_amount(5)`     — `throwIf(40, 5 == 0)` does NOT trip → returns 1.
-///   * `guard_amount(0)`     — `throwIf(40, 0 == 0)` trips         → io_event(40), call_exit None.
-///   * `guard_threshold(9)`  — `throwUnless(36, 9 >= 7)` does NOT trip → returns 1.
-///   * `guard_threshold(1)`  — `throwUnless(36, 1 >= 7)` trips    → io_event(36), call_exit None.
-///
-/// EXACTLY two io_events fire (one per tripped gate); a third io_event
-/// from a non-tripping gate would be a regression of the runtime-aware
-/// path back to the static-sweep behaviour and is the key thing this
-/// test guards against.  The metadata tag (`"TolkThrow"`) reuses the
-/// existing channel so the frontend's error log can render guards
-/// alongside unconditional throws.
-#[test]
-fn test_throw_unless_throw_if_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_throw_unless_throw_if_test_via_ct_print_full",
-        "throw_unless_throw_if_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "guard_amount",
-            "guard_threshold"
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(18), "steps; counts={counts}");
-    // Six calls: the `<toplevel>` root frame, compute (1),
-    // guard_amount (2 — once succeeding, once tripping),
-    // guard_threshold (2 — once succeeding, once tripping).
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    // EXACTLY two io_events — the tripping `throwIf(40, 0==0)` and
-    // the tripping `throwUnless(36, 1>=7)`.  Non-tripping guards
-    // must NOT emit io_events; that is the key M10 invariant
-    // separating runtime-aware emission from the legacy static
-    // sweep.
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(2),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 18 steps + 6 call_entry + 6 call_exit + 2 io = 32 events.
-    assert_eq!(events.len(), 32, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "guard_amount".to_string(),
-            "guard_amount".to_string(),
-            "guard_threshold".to_string(),
-            "guard_threshold".to_string(),
-        ],
-    );
-
-    // Per-iteration variable trail.  `ok_a` and `ok_c` bind to 1
-    // (gate didn't trip); `ok_b` and `ok_d` are NOT bound (the
-    // tripping callee returned None so the caller's binding
-    // silently falls through, matching the recorder's
-    // "best-effort, never panic" discipline).  Similarly `total`
-    // never binds because two of its operands are missing — the
-    // arithmetic surfaces as a TVM tvm_exception, but the trace
-    // continues to finalise cleanly.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            // compute(): probe_a, then guard_amount(5) succeeds.
-            ("probe_a".into(), 5),
-            ("value".into(), 5),
-            ("ok_a".into(), 1),
-            // probe_b = 0; guard_amount(0) trips → Error(40);
-            // ok_b is NOT bound.
-            ("probe_b".into(), 0),
-            ("value".into(), 0),
-            // probe_c = 9; guard_threshold(9) succeeds.
-            ("probe_c".into(), 9),
-            ("probe".into(), 9),
-            ("ok_c".into(), 1),
-            // probe_d = 1; guard_threshold(1) trips → Error(36);
-            // ok_d is NOT bound; `total` cannot compute.
-            ("probe_d".into(), 1),
-            ("probe".into(), 1),
-        ],
-    );
-
-    // Pin the exact io_event text + ordering.  First the throwIf
-    // fires inside guard_amount(0); then the throwUnless fires
-    // inside guard_threshold(1).
-    let io_events: Vec<&serde_json::Value> = events
-        .iter()
-        .filter(|e| e["kind"] == "io" && e["io_kind"] == "Error")
-        .collect();
-    assert_eq!(io_events.len(), 2, "exactly two Error events");
-    assert_eq!(
-        io_events[0]["text"].as_str(),
-        Some("throwIf: code 40"),
-        "first Error text"
-    );
-    assert_eq!(
-        io_events[1]["text"].as_str(),
-        Some("throwUnless: code 36"),
-        "second Error text"
-    );
-
-    // Returns: succeeding guards return Int(1); tripping guards
-    // produce a Void exit (the recorder surfaces unbound returns as
-    // NONE_VALUE which ct-print decodes as kind: "Void").
-    let returns: Vec<(String, Option<i64>)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let fname = e["function"].as_str().expect("function").to_string();
-            let rv = &e["return_value"];
-            let i = rv["i"].as_i64();
-            (fname, i)
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("guard_amount".into(), Some(1)),
-            ("guard_amount".into(), None),
-            ("guard_threshold".into(), Some(1)),
-            ("guard_threshold".into(), None),
-            ("compute".into(), None),
-        ],
-    );
-}
-
-// --- builder_refs_test.tolk ------------------------------------------------
-
-/// Records `builder_refs_test.tolk` and pins the recorder's
-/// extended Builder/Slice ref-bearing op coverage.  Where
-/// `cell_ops_test.tolk` exercised only int-flat payloads, this
-/// fixture drives `storeRef` / `loadRef` (sub-cell append + pop),
-/// `storeAddress` / `loadAddress` (address-shaped scalars), and the
-/// recorder's parallel ref-queue cursor on the Slice ValueRecord.
-///
-/// Spec-compliant recording surfaces:
-///   * each Builder/Cell/Slice's ref queue alongside its int payload
-///     (`Cell([200, 51966]) refs=[Cell([101])]`) so the trace shape
-///     diverges visibly from the no-ref `cell_ops_test.tolk` outputs,
-///   * `loadRef()` returning the sub-cell with the exact int payload
-///     stored at the source site (`Cell([101])`),
-///   * `loadAddress()` returning the stored address scalar as a real
-///     Int ValueRecord (51966 = 0xCAFE; the fixture uses decimal so
-///     it parses through the int-only TVM expression compiler).
-#[test]
-fn test_builder_refs_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_builder_refs_test_via_ct_print_full",
-        "builder_refs_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "pack_outer",
-            "pack_inner",
-            "unpack"
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(24), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 24 steps + 5 call_entry + 5 call_exit = 34 events.
-    assert_eq!(events.len(), 34, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "pack_outer".to_string(),
-            "pack_inner".to_string(),
-            "unpack".to_string(),
-        ],
-    );
-
-    // Per-binding (varname, ValueRecord::kind) trail.  Cell / Slice /
-    // Builder shapes surface as Raw.  This is the strict equivalent
-    // of cell_ops_test's `var_kinds` assertion but extended with the
-    // ref-queue annotations.
-    let var_kinds: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_kinds,
-        vec![
-            // pack_inner(): ib, ib1, inner.
-            ("ib".into(), "Raw".into()),
-            ("ib1".into(), "Raw".into()),
-            ("inner".into(), "Raw".into()),
-            // pack_outer(): receives inner from pack_inner(), builds outer.
-            ("inner".into(), "Raw".into()),
-            ("ob".into(), "Raw".into()),
-            ("ob1".into(), "Raw".into()),
-            ("ob2".into(), "Raw".into()),
-            ("ob3".into(), "Raw".into()),
-            ("outer".into(), "Raw".into()),
-            // compute(): packed = pack_outer() result.
-            ("packed".into(), "Raw".into()),
-            // unpack(c): c (param), s, marker, sub, addr, sub_s, inner_val, combined.
-            ("c".into(), "Raw".into()),
-            ("s".into(), "Raw".into()),
-            ("marker".into(), "Int".into()),
-            ("sub".into(), "Raw".into()),
-            ("addr".into(), "Int".into()),
-            ("sub_s".into(), "Raw".into()),
-            ("inner_val".into(), "Int".into()),
-            ("combined".into(), "Int".into()),
-            // compute(): decoded = unpack(packed) result.
-            ("decoded".into(), "Int".into()),
-        ],
-    );
-
-    // Pin the exact Raw `r` strings for the ref-bearing values so a
-    // regression in the ref-queue serialisation surfaces immediately.
-    // These are the key M10 invariants that distinguish this fixture
-    // from cell_ops_test (which produced bare `Cell([...])` strings).
-    let raw_by_name = |name: &str, expected_r: &str| {
-        let entry = events
-            .iter()
-            .filter(|e| e["kind"] == "step")
-            .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-            .find(|v| v["varname"] == name && v["value"]["kind"] == "Raw")
-            .unwrap_or_else(|| panic!("expected `{name}` to surface as Raw"));
+fn test_bitwise_ops_test_loop_trail() {
+    for doc in check_file("test_bitwise_ops_test_loop_trail", "bitwise_ops_test.tolk") {
+        assert_eq!(trail(&doc, "popCount", "bits"), (0..=8).collect::<Vec<_>>());
         assert_eq!(
-            entry["value"]["r"].as_str(),
-            Some(expected_r),
-            "Raw.r for `{name}`"
+            trail(&doc, "popCount", "v"),
+            vec![4044, 2022, 1011, 505, 252, 126, 63, 31, 15, 7, 3, 1, 0]
         );
-    };
-    raw_by_name("inner", "Cell([101])");
-    raw_by_name("ob2", "Builder([200]) refs=[Cell([101])]");
-    raw_by_name("ob3", "Builder([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("outer", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("packed", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("c", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("sub", "Cell([101])");
-
-    // Spot-check the int payloads recovered from `loadInt` /
-    // `loadAddress`.  Cursor walk inside `unpack`:
-    //   loadInt(32) -> marker = 200
-    //   loadRef()    -> sub = Cell([101])  (cursor unchanged)
-    //   loadAddress() -> addr = 51966
-    let marker_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "marker")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(marker_vals, vec![200]);
-
-    let addr_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "addr")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(addr_vals, vec![51966]);
-
-    let inner_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "inner_val")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(inner_vals, vec![101]);
-
-    // Returns:
-    //   pack_inner -> Cell([101])      (Raw)
-    //   pack_outer -> Cell([200,51966]) refs=[Cell([101])]  (Raw)
-    //   unpack     -> 52267  (200 + 101 + 51966)
-    //   compute    -> 52267
-    let returns = program_call_exits(&doc);
-    assert_eq!(returns.len(), 4);
-    assert_eq!(returns[0]["return_value"]["kind"].as_str(), Some("Raw"));
-    assert_eq!(
-        returns[0]["return_value"]["r"].as_str(),
-        Some("Cell([101])")
-    );
-    assert_eq!(returns[1]["return_value"]["kind"].as_str(), Some("Raw"));
-    assert_eq!(
-        returns[1]["return_value"]["r"].as_str(),
-        Some("Cell([200, 51966]) refs=[Cell([101])]")
-    );
-    assert_eq!(returns[2]["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(returns[2]["return_value"]["i"].as_i64(), Some(52267));
-    assert_eq!(returns[3]["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(returns[3]["return_value"]["i"].as_i64(), Some(52267));
+    }
 }
 
-// --- multiline_struct_test.tolk --------------------------------------------
-
-/// Records `multiline_struct_test.tolk` and pins the recorder's
-/// multi-line struct- and tuple-literal parsing.  The hand-rolled
-/// parser was strictly line-oriented prior to this fixture; a
-/// `Point { x: 3, y: 4 }` literal that fit on one line parsed but the
-/// same value split across `Point {`, `    x: 3,`, `    y: 4`, `};`
-/// did not.  The fixture contains exactly two such multi-line
-/// literals — a struct and a tuple — and the test asserts that both
-/// surface as the SAME `ValueRecord::Struct` / `ValueRecord::Tuple`
-/// shapes that the equivalent single-line literals in
-/// `tuples_structs_test.tolk` produce.
-#[test]
-fn test_multiline_struct_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_multiline_struct_test_via_ct_print_full",
-        "multiline_struct_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec!["<toplevel>", "main", "compute", "make_point", "make_triple"],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(15), "steps; counts={counts}");
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 15 steps + 4 call_entry + 4 call_exit = 23 events.
-    assert_eq!(events.len(), 23, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "make_point".to_string(),
-            "make_triple".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "make_point".to_string(),
-            "make_triple".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- Structured variable shapes ---------------------------------
-    // Every (varname, value.kind) pair in source-emission order.  The
-    // multi-line struct (`p`) MUST surface as a Struct — not as a
-    // bare Int that swallowed the literal — and the multi-line tuple
-    // (`t`) MUST surface as a Tuple.
-    let var_sequence: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // make_point: multi-line struct literal.
-            ("p".into(), "Struct".into()),
-            ("sq".into(), "Int".into()),
-            // back in compute: pt = make_point().
-            ("pt".into(), "Int".into()),
-            // make_triple: multi-line tuple literal.
-            ("t".into(), "Tuple".into()),
-            ("first".into(), "Int".into()),
-            ("second".into(), "Int".into()),
-            ("third".into(), "Int".into()),
-            ("total".into(), "Int".into()),
-            // back in compute: tr = make_triple(); grand = pt + tr.
-            ("tr".into(), "Int".into()),
-            ("grand".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Spot-check the multi-line struct payload -------------------
-    let p_struct = find_var_value(&doc, "p", "Struct");
-    let fields = p_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(fields.len(), 2);
-    assert_eq!(fields[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(fields[0]["i"].as_i64(), Some(3));
-    assert_eq!(fields[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(fields[1]["i"].as_i64(), Some(4));
-
-    // ----- Spot-check the multi-line tuple payload --------------------
-    let t_tuple = find_var_value(&doc, "t", "Tuple");
-    let elements = t_tuple["elements"]
-        .as_array()
-        .expect("Tuple elements array");
-    assert_eq!(elements.len(), 3);
-    assert_eq!(elements[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(elements[0]["i"].as_i64(), Some(11));
-    assert_eq!(elements[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(elements[1]["i"].as_i64(), Some(22));
-    assert_eq!(elements[2]["kind"].as_str(), Some("Int"));
-    assert_eq!(elements[2]["i"].as_i64(), Some(33));
-
-    // ----- Return values ----------------------------------------------
-    // make_point -> 25 (3*3 + 4*4); make_triple -> 66 (11+22+33);
-    // compute -> 91 (25+66).
-    let return_values: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        return_values,
-        vec![
-            ("make_point".into(), 25),
-            ("make_triple".into(), 66),
-            ("compute".into(), 91),
-        ],
-    );
-}
-
-// --- function_attributes_test.tolk -----------------------------------------
-
-/// Records `function_attributes_test.tolk` and pins the recorder's
-/// handling of Tolk's function-attribute decorators (`@method_id(N)`,
-/// `@inline`, `@inline_ref`, `@pure`).  Real-world TON contracts use
-/// these pervasively; a recorder that drops the decorated helper or
-/// mis-attributes its body is a strict regression.  This test asserts
-/// that all four decorated helpers (`owner_id`, `add`, `store_zero`,
-/// `is_positive`) surface as regular `Function` entries and that
-/// invocation produces the canonical Call/Return event shape.
-#[test]
-fn test_function_attributes_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_function_attributes_test_via_ct_print_full",
-        "function_attributes_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "owner_id",
-            "add",
-            "store_zero",
-            "is_positive",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
-    // 5 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 13 steps + 6 call_entry + 6 call_exit = 25 events.
-    assert_eq!(events.len(), 25, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "owner_id".to_string(),
-            "add".to_string(),
-            "store_zero".to_string(),
-            "is_positive".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "owner_id".to_string(),
-            "add".to_string(),
-            "store_zero".to_string(),
-            "is_positive".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-step (varname, i64) trail.  `add(a, b)` and `is_positive(x)`
-    // surface their formal-parameter bindings as regular Int vars
-    // (alongside the locals in compute), so the trail interleaves
-    // arg-binding steps with the caller's let-binding steps.  Final
-    // grand = owner_id() + add(2,3) + store_zero() + is_positive(7)
-    //       = 42         + 5        + 0            + 1
-    //       = 48.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("oid".into(), 42),
-            ("a".into(), 2),
-            ("b".into(), 3),
-            ("sum".into(), 5),
-            ("zero".into(), 0),
-            ("x".into(), 7),
-            ("pos".into(), 1),
-            ("grand".into(), 48),
-        ],
-    );
-
-    // Return values: owner_id->42, add->5, store_zero->0,
-    // is_positive(7)->1, compute->48.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("owner_id".into(), 42),
-            ("add".into(), 5),
-            ("store_zero".into(), 0),
-            ("is_positive".into(), 1),
-            ("compute".into(), 48),
-        ],
-    );
-}
-
-// --- method_receivers_test.tolk --------------------------------------------
-
-/// Records `method_receivers_test.tolk` and pins the recorder's
-/// handling of Tolk's method-receiver syntax: `fun (self T) name()`.
-/// The receiver-bearing helper registers under the qualified name
-/// `T.name` (mirroring Rust's `T::name` and Go's method set), and a
-/// method call `bag.length()` resolves via the receiver's struct
-/// type to the qualified name with the LHS bound to `self` for the
-/// duration of the call.
-#[test]
-fn test_method_receivers_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_method_receivers_test_via_ct_print_full",
-        "method_receivers_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // Method-receiver helpers register under `<Type>.<name>` so the
-    // calltrace pane can disambiguate `Bag.length` from a hypothetical
-    // free-standing `length()`.  `<toplevel>` is the call tree's root,
-    // registered by the writer's `start` — see the "`<toplevel>` root
-    // frame" note above.
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "main", "compute", "Bag.length", "Bag.head"],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 9 steps + 4 call_entry + 4 call_exit = 17 events.
-    assert_eq!(events.len(), 17, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "Bag.length".to_string(),
-            "Bag.head".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "Bag.length".to_string(),
-            "Bag.head".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- Per-step (varname, kind) trail -----------------------------
-    // bag is a Struct literal; `self` (the implicit receiver) is bound
-    // as a Struct on entry to each method; n / h / total are scalar
-    // Ints in the caller.
-    let var_sequence: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            ("bag".into(), "Struct".into()),
-            // Bag.length body — `self` bound to the bag struct.
-            ("self".into(), "Struct".into()),
-            // back in compute: n = bag.length() = 3.
-            ("n".into(), "Int".into()),
-            // Bag.head body — `self` bound again.
-            ("self".into(), "Struct".into()),
-            // back in compute: h = bag.head() = 10.
-            ("h".into(), "Int".into()),
-            // total = n + h = 13.
-            ("total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- bag struct payload -----------------------------------------
-    let bag_struct = find_var_value(&doc, "bag", "Struct");
-    let bag_fields = bag_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(bag_fields.len(), 3);
-    assert_eq!(bag_fields[0]["i"].as_i64(), Some(10));
-    assert_eq!(bag_fields[1]["i"].as_i64(), Some(20));
-    assert_eq!(bag_fields[2]["i"].as_i64(), Some(30));
-
-    // ----- self struct payload (must match `bag` exactly) -------------
-    let self_struct = find_var_value(&doc, "self", "Struct");
-    let self_fields = self_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(self_fields.len(), 3);
-    assert_eq!(self_fields[0]["i"].as_i64(), Some(10));
-    assert_eq!(self_fields[1]["i"].as_i64(), Some(20));
-    assert_eq!(self_fields[2]["i"].as_i64(), Some(30));
-
-    // ----- Return values ----------------------------------------------
-    // Bag.length -> 3 (hard-coded); Bag.head -> 10 (self.a);
-    // compute -> 13 (n + h).
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("Bag.length".into(), 3),
-            ("Bag.head".into(), 10),
-            ("compute".into(), 13),
-        ],
-    );
-}
-
-// --- variant_constructors_test.tolk ----------------------------------------
-
-/// Records `variant_constructors_test.tolk` and pins the recorder's
-/// variant-constructor handling.  A `type Status = Pending | Active
-/// | Failed;` union declaration registers each name as a variant
-/// constructor; subsequent `Pending { ... }` / `Active { n: 7 }` /
-/// `Failed { reason: 13 }` literals lift to `ValueRecord::Variant`
-/// (with the constructor name as the discriminator and the field
-/// tuple as the contents) instead of a plain `ValueRecord::Struct`.
-/// Each branch helper computes a deterministic int (0, 7, -13) so
-/// the per-variant `result` int and the aggregated `total = -6`
-/// pin both halves of the wire shape strictly.
-#[test]
-fn test_variant_constructors_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_variant_constructors_test_via_ct_print_full",
-        "variant_constructors_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "dispatch_pending",
-            "dispatch_active",
-            "dispatch_failed",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(16), "steps; counts={counts}");
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 16 steps + 5 call_entry + 5 call_exit = 26 events.
-    assert_eq!(events.len(), 26, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "dispatch_pending".to_string(),
-            "dispatch_active".to_string(),
-            "dispatch_failed".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "dispatch_pending".to_string(),
-            "dispatch_active".to_string(),
-            "dispatch_failed".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- Per-step (varname, kind) trail -----------------------------
-    let var_sequence: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // dispatch_pending body.
-            ("s".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            // back in compute: p = dispatch_pending().
-            ("p".into(), "Int".into()),
-            // dispatch_active body.
-            ("s".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            // back in compute: a = dispatch_active().
-            ("a".into(), "Int".into()),
-            // dispatch_failed body.
-            ("s".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            // back in compute: f = dispatch_failed(); total = p + a + f.
-            ("f".into(), "Int".into()),
-            ("total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Per-variant discriminator + contents -----------------------
-    // Walk the step events and collect every Variant binding in
-    // emission order, then assert on the discriminator + first-field
-    // payload.
-    let variant_payloads: Vec<(String, i64)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["value"]["kind"] == "Variant")
-        .map(|v| {
-            let disc = v["value"]["discriminator"]
-                .as_str()
-                .expect("discriminator")
-                .to_string();
-            let contents = &v["value"]["contents"];
-            assert_eq!(contents["kind"].as_str(), Some("Struct"));
-            let fields = contents["field_values"]
-                .as_array()
-                .expect("contents.field_values");
-            assert_eq!(
-                fields.len(),
-                1,
-                "{disc} variant must carry exactly one field"
-            );
-            assert_eq!(fields[0]["kind"].as_str(), Some("Int"));
-            (disc, fields[0]["i"].as_i64().expect("Int.i"))
-        })
-        .collect();
-    assert_eq!(
-        variant_payloads,
-        vec![
-            ("Pending".into(), 0),
-            ("Active".into(), 7),
-            ("Failed".into(), 13),
-        ],
-    );
-
-    // ----- Return values ----------------------------------------------
-    // dispatch_pending -> 0 (placeholder field); dispatch_active -> 7
-    // (n field); dispatch_failed -> -13 (0 - reason); compute -> -6.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("dispatch_pending".into(), 0),
-            ("dispatch_active".into(), 7),
-            ("dispatch_failed".into(), -13),
-            ("compute".into(), -6),
-        ],
-    );
-}
-
-// --- bitwise_ops_test.tolk -------------------------------------------------
-
-/// Records `bitwise_ops_test.tolk` and pins the recorder's bitwise
-/// operator coverage: `&`, `|`, `^`, `~`, `<<`, `>>`.  The TVM
-/// expression pipeline gained `b0`/`b1`/`b2` (AND/OR/XOR), `b3`
-/// (NOT), and `ac`/`ad` (LSHIFT/RSHIFT) opcode emission for these
-/// constructs; this test asserts that each result variable lands as
-/// the canonical TVM-computed integer (signed-wraparound semantics:
-/// `~240 = -241` per the TVM `NOT` definition).  The chained
-/// `combined` expression `(c | d) ^ (e & f)` exercises the
-/// precedence relationship between `|`, `^`, and `&`.
-#[test]
-fn test_bitwise_ops_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_bitwise_ops_test_via_ct_print_full",
-        "bitwise_ops_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(functions, vec!["<toplevel>", "main", "bitwise"]);
-
-    let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
-    // 1 program call + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 12 steps + 2 call_entry + 2 call_exit = 16 events.
-    assert_eq!(events.len(), 16, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "bitwise".to_string()]
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec!["bitwise".to_string(), "<toplevel>".to_string()]
-    );
-
-    // Per-variable computed value.  TVM's `NOT` (`~x`) is `-x - 1`
-    // (signed-integer complement); LSHIFT / RSHIFT are
-    // arithmetic-shift left / right; AND / OR / XOR are the obvious
-    // bit-by-bit ops.  The chained `combined = (c | d) ^ (e & f)`
-    // exercises `&` binding tighter than `^` and `|`:
-    //   (0 | 255) ^ (255 & -241)
-    //   = 255 ^ 15
-    //   = 240
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("a".into(), 240),
-            ("b".into(), 15),
-            ("c".into(), 0),    // 240 & 15 = 0
-            ("d".into(), 255),  // 240 | 15 = 255
-            ("e".into(), 255),  // 240 ^ 15 = 255
-            ("f".into(), -241), // ~240 = -241 (TVM NOT)
-            ("g".into(), 3840), // 240 << 4 = 3840
-            ("h".into(), 60),   // 240 >> 2 = 60
-            ("combined".into(), 240),
-        ],
-    );
-
-    // Return value: bitwise() returns combined = 240.
-    let returns: Vec<i64> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(returns, vec![240]);
-}
-
-// --- generics_test.tolk ----------------------------------------------------
-
-/// Records `generics_test.tolk` and pins Tolk's parametric polymorphism
-/// surface: `fun max<T>(a: T, b: T): T` declares the generic helper,
-/// `max<int>(3, 5)` instantiates it at the call site, and `Box<T>`
-/// is the canonical generic-struct shape.  Spec-compliant recording
-/// strips the `<...>` suffix at both the declaration and the call
-/// site (the trace's `ValueRecord` is a function of the runtime
-/// `Value`, not of `T`), so the function map resolves
-/// `max<int>(3, 5)` → declared `max(...)` and the per-instantiation
-/// formals/return surface as concrete `Int` ValueRecords (NOT erased
-/// to a single `T` placeholder).
-#[test]
-fn test_generics_test_via_ct_print_full() {
-    let Some((doc, source_path)) =
-        record_and_dump_full("test_generics_test_via_ct_print_full", "generics_test.tolk")
-    else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // The generic helper `max<T>` registers under the bare name `max`
-    // (recorder strips `<...>`); same for `take_box` (no generics in
-    // its name).  All four user functions plus `main` show up, under
-    // the `<toplevel>` root the writer's `start` registers — see the
-    // "`<toplevel>` root frame" note above.
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "main", "compute", "max", "take_box"]
-    );
-
-    let counts = &doc["counts"];
-    // 4 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    assert_step_indices_monotonic(&doc);
-
-    // Two distinct `max<int>` invocations + one `take_box` invocation
-    // + the outer `compute()` dispatch = 4 entries, nested in the
-    // `<toplevel>` root frame.  Each `max` body walks the if/else once;
-    // the entry order is "compute, then each call as it appears in
-    // source".
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "max".to_string(),
-            "max".to_string(),
-            "take_box".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "max".to_string(),
-            "max".to_string(),
-            "take_box".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-step (varname, kind) trail.  Both `max<int>` invocations
-    // surface formal `a`/`b` and local `winner` as plain `Int`; the
-    // generic Box<int> literal lifts to a real `Struct` (NOT erased
-    // to a single placeholder).
-    let var_sequence: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // First max<int>(3, 5): a/b bound, winner initially=a, then re-bound
-            // when b > a fires.
-            ("a".into(), "Int".into()),
-            ("b".into(), "Int".into()),
-            ("winner".into(), "Int".into()),
-            ("winner".into(), "Int".into()),
-            // back in compute(): x = max<int>(3, 5).
-            ("x".into(), "Int".into()),
-            // Second max<int>(50, 50): a/b/winner; b > a is false so
-            // winner stays =a.
-            ("a".into(), "Int".into()),
-            ("b".into(), "Int".into()),
-            ("winner".into(), "Int".into()),
-            // back in compute(): y.
-            ("y".into(), "Int".into()),
-            // Box<int> literal lifts to Struct (NOT erased).
-            ("b".into(), "Struct".into()),
-            // take_box body just returns box.value; the formal
-            // `box` binds to the Box struct as its parameter step.
-            ("box".into(), "Struct".into()),
-            // back in compute(): z (helper return), total.
-            ("z".into(), "Int".into()),
-            ("total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Box struct payload -----------------------------------------
-    let box_struct = find_var_value(&doc, "b", "Struct");
-    let box_fields = box_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(box_fields.len(), 1);
-    assert_eq!(box_fields[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(box_fields[0]["i"].as_i64(), Some(7));
-
-    // ----- Return values ----------------------------------------------
-    // First max -> 5; second max -> 50; take_box -> 7; compute -> 5+50+7 = 62.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("max".into(), 5),
-            ("max".into(), 50),
-            ("take_box".into(), 7),
-            ("compute".into(), 62),
-        ],
-    );
-}
-
-// --- imports_test.tolk -----------------------------------------------------
-
-/// Records `imports_test.tolk` and pins Tolk's `import "path";`
-/// cross-file resolution.  Spec-compliant recording loads each
-/// imported file, parses it, registers its functions, and emits
-/// step events from the imported helpers under THEIR source path
-/// (not the entry file's), so the frontend's source pane lands on
-/// the right file when the user steps into a helper.
-#[test]
-fn test_imports_test_via_ct_print_full() {
-    let Some((doc, source_path)) =
-        record_and_dump_full("test_imports_test_via_ct_print_full", "imports_test.tolk")
-    else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // Entry file declares main + compute; helpers file contributes
-    // double + pair_sum.  Encounter order: the `<toplevel>` root the
-    // writer's `start` registers (see the "`<toplevel>` root frame"
-    // note above), then main, compute (from entry), then double,
-    // pair_sum (from imported helpers in declaration order).
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "main", "compute", "double", "pair_sum"],
-    );
-
-    let counts = &doc["counts"];
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    assert_step_indices_monotonic(&doc);
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "double".to_string(),
-            "pair_sum".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "double".to_string(),
-            "pair_sum".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- Per-step (varname, kind) trail -----------------------------
-    // Walks every step's vars in source-emission order.  `p` is a
-    // Struct (Pair literal); everything else is Int.
-    let var_sequence: Vec<(String, String)> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // compute calls double(5) — double body binds formal `x`,
-            // then local `d`; back in compute `d = double(5)`.
-            ("x".into(), "Int".into()),
-            ("d".into(), "Int".into()),
-            ("d".into(), "Int".into()),
-            // compute: p = Pair { a: 3, b: 4 }.
-            ("p".into(), "Struct".into()),
-            // compute calls pair_sum(p) — pair_sum body binds formal
-            // `p` (Struct) then local `s` (Int); back in compute the
-            // return surfaces as `s`.
-            ("p".into(), "Struct".into()),
-            ("s".into(), "Int".into()),
-            ("s".into(), "Int".into()),
-            // compute: total = d + s.
-            ("total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Spot-check the Pair struct payload -------------------------
-    let pair_struct = find_var_value(&doc, "p", "Struct");
-    let pair_fields = pair_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(pair_fields.len(), 2);
-    assert_eq!(pair_fields[0]["i"].as_i64(), Some(3));
-    assert_eq!(pair_fields[1]["i"].as_i64(), Some(4));
-
-    // ----- Numeric trail (Int only, in source-emission order) ---------
-    let int_trail: Vec<(String, i64)> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["value"]["kind"].as_str() == Some("Int"))
-        .map(|v| {
-            (
-                v["varname"].as_str().expect("varname").to_string(),
-                v["value"]["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        int_trail,
-        vec![
-            ("x".into(), 5),
-            ("d".into(), 10),
-            ("d".into(), 10),
-            ("s".into(), 7),
-            ("s".into(), 7),
-            ("total".into(), 17),
-        ],
-    );
-
-    // ----- Strict per-step source-path pin ----------------------------
-    // Walk every step event and bucket the source path by file
-    // basename.  Steps emitted from the entry file (`compute()`,
-    // outer dispatch) MUST land under `imports_test.tolk`, while
-    // steps from imported helpers (`double()`, `pair_sum()`) MUST
-    // land under `imports_helpers.tolk`.  A recorder that lumps
-    // everything under the entry file fails this check.
-    let path_buckets: std::collections::BTreeMap<String, usize> = {
-        let mut buckets = std::collections::BTreeMap::new();
-        for ev in doc["events"].as_array().expect("events array") {
-            if ev["kind"] != "step" {
-                continue;
-            }
-            let raw_path = ev["path"]
-                .as_str()
-                .expect("step.path str on every step event")
-                .to_string();
-            // ct-print --strip-paths rewrites absolute parents but
-            // doesn't reduce to basename; do that here so the bucket
-            // keys are stable across machines.
-            let basename = std::path::Path::new(&raw_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or(raw_path);
-            *buckets.entry(basename).or_insert(0) += 1;
-        }
-        buckets
-    };
-    // Helpers file contributes step events from `double()` (2 stmts:
-    // var binding + return) and `pair_sum()` (2 stmts: var binding +
-    // return) = 4.  Entry file contributes the rest.
-    assert_eq!(
-        path_buckets.get("imports_helpers.tolk").copied(),
-        Some(4),
-        "expected 4 step events to land under imports_helpers.tolk; \
-         got buckets={path_buckets:?}"
-    );
-    assert_eq!(
-        path_buckets.get("imports_test.tolk").copied(),
-        Some(7),
-        "expected 7 step events to land under imports_test.tolk; \
-         got buckets={path_buckets:?}"
-    );
-    assert_eq!(
-        path_buckets.len(),
-        2,
-        "expected exactly two distinct source paths in step events; \
-         got buckets={path_buckets:?}"
-    );
-
-    // ----- Per-call function-source-path pin --------------------------
-    // The function-registration metadata also carries each function's
-    // source line.  We don't have direct access to per-function paths
-    // through the JSON dump (ct-print collapses them under metadata),
-    // but the call_entry events do carry the path of the call line —
-    // double + pair_sum must enter from imported_helpers' line numbers,
-    // while compute enters from the entry file.
-    //
-    // We assert via the per-step bucket above; the per-call shape is
-    // already pinned via observed_call_sequence + observed_exit_sequence.
-
-    // ----- Return values ----------------------------------------------
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("double".into(), 10),
-            ("pair_sum".into(), 7),
-            ("compute".into(), 17),
-        ],
-    );
-}
-
-// --- match_test.tolk -------------------------------------------------------
-
-/// Records `match_test.tolk` and pins Tolk's pattern-matching surface.
-/// Spec-compliant recording surfaces:
-///   * the scrutinee binding lifts to a `ValueRecord::Variant` whose
-///     discriminator is the construction-site name (`Pending`,
-///     `Active`, `Failed`),
-///   * exactly one arm fires per dispatch — the one whose
-///     constructor matches the scrutinee's discriminator (NOT a
-///     lexical last-arm-wins fallback),
-///   * payload bindings (`Active(n) => ...`) bind the local name `n`
-///     to the variant's first field for the duration of the arm.
 #[test]
 fn test_match_test_via_ct_print_full() {
-    let Some((doc, source_path)) =
-        record_and_dump_full("test_match_test_via_ct_print_full", "match_test.tolk")
-    else {
-        return;
-    };
+    for doc in check_file("test_match_test_via_ct_print_full", "match_test.tolk") {
+        assert_eq!(trail(&doc, "main", "total"), vec![0, 6, -97]);
+        assert_eq!(trail(&doc, "main", "i"), vec![0, 1, 2, 3]);
+    }
+}
 
-    assert_metadata_program_ends_with(&doc, &source_path);
+/// The canonical cross-recorder values: a=10, b=32, sum_val=42,
+/// doubled=84, final_result=94.
+#[test]
+fn test_flow_test_canonical_values() {
+    for doc in check_file("test_flow_test_canonical_values", "flow_test.tolk") {
+        assert_eq!(trail(&doc, "compute", "sum_val"), vec![42]);
+        assert_eq!(trail(&doc, "compute", "doubled"), vec![84]);
+        assert_eq!(trail(&doc, "compute", "final_result"), vec![94]);
+    }
+}
 
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "dispatch_pending",
-            "classify",
-            "dispatch_active",
-            "dispatch_failed",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // 7 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(8), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    assert_step_indices_monotonic(&doc);
-
-    // Compute calls dispatch_pending → classify, then dispatch_active
-    // → classify, then dispatch_failed → classify.  Each
-    // dispatch_X also calls classify, so the entry sequence is the
-    // dispatch helper followed immediately by classify — all nested in
-    // the `<toplevel>` root frame.
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "dispatch_pending".to_string(),
-            "classify".to_string(),
-            "dispatch_active".to_string(),
-            "classify".to_string(),
-            "dispatch_failed".to_string(),
-            "classify".to_string(),
-        ],
-    );
-    // Re-pinned against trace-format-nim's same-step call_exit LIFO
-    // ordering (ct_print fix 2cd1a10).  Each dispatch_X calls classify,
-    // so classify is the deeper (inner) call and — by LIFO — its exit
-    // precedes its enclosing dispatch_X exit.  compute is the outermost
-    // program frame and exits last, followed only by the `<toplevel>`
-    // root frame.
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "classify".to_string(),
-            "dispatch_pending".to_string(),
-            "classify".to_string(),
-            "dispatch_active".to_string(),
-            "classify".to_string(),
-            "dispatch_failed".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- Spec-correct arm firing pin --------------------------------
-    // Walk the trace and collect every variable named `result` (the
-    // local rebound by the chosen arm).  classify is invoked three
-    // times — once per scrutinee — so we must see `result` rebound
-    // three times to match the three dispatched constructors.
-    //
-    // The arm-firing semantics are pinned via the per-call result:
-    //   * Pending  → arm `Pending => { result = 0; }`        → 0
-    //   * Active   → arm `Active(n) => { result = n; }`      → 7
-    //   * Failed   → arm `Failed(reason) => { result = -reason; }` → -13
-    //
-    // If the recorder fell through to a lexical last-arm-wins
-    // strategy, every classify call would land at result = -reason
-    // and the per-call returns would no longer match this list.
-    let classify_returns: Vec<i64> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "call_exit" && e["function"] == "classify")
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .collect();
-    assert_eq!(classify_returns, vec![0, 7, -13]);
-
-    // ----- Per-step (varname, kind) trail -----------------------------
-    // The scrutinee `s` lifts to a Variant in each dispatch helper;
-    // the `status` parameter carries that variant into classify; the
-    // `n` / `reason` payload bindings bind to Int (the variant's
-    // first field) inside the chosen arm.
-    let var_sequence: Vec<(String, String)> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_sequence,
-        vec![
-            // dispatch_pending: s = Pending { placeholder: 99 }.
-            ("s".into(), "Variant".into()),
-            // classify body: status param + result init + result rebind via Pending arm.
-            ("status".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            ("result".into(), "Int".into()),
-            // back in compute: p = dispatch_pending() = 0.
-            ("p".into(), "Int".into()),
-            // dispatch_active: s = Active { n: 7 }.
-            ("s".into(), "Variant".into()),
-            ("status".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            ("result".into(), "Int".into()),
-            ("a".into(), "Int".into()),
-            // dispatch_failed: s = Failed { reason: 13 }.
-            ("s".into(), "Variant".into()),
-            ("status".into(), "Variant".into()),
-            ("result".into(), "Int".into()),
-            ("result".into(), "Int".into()),
-            ("f".into(), "Int".into()),
-            ("total".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Per-arm result Int values ----------------------------------
-    // Walk every `result` re-binding in source-emission order; the
-    // first three are init=0, the next three are the arm-driven
-    // rebinds (0 / 7 / -13).
-    let result_ints: Vec<i64> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"].as_str() == Some("result"))
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(result_ints, vec![0, 0, 0, 7, 0, -13]);
-
-    // ----- Outer compute return ---------------------------------------
-    // total = 0 + 7 + -13 = -6.
-    let compute_return: i64 = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "compute")
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            rv["i"].as_i64().expect("Int.i")
-        })
-        .expect("compute call_exit");
-    assert_eq!(compute_return, -6);
-
-    // ----- Sanity-check the source path on every step event ----------
-    // The single-file fixture must have every step carry the same
-    // path (no spurious cross-file leak).
-    let prog = doc["metadata"]["program"]
-        .as_str()
-        .expect("metadata.program");
-    let want = source_path
-        .file_name()
-        .expect("source filename")
-        .to_string_lossy();
-    for ev in doc["events"].as_array().expect("events array") {
-        if ev["kind"] != "step" {
+/// Every invocation a fixture header states is pinned here, and every pin
+/// is an invocation a header states: no fixture runs unchecked.
+#[test]
+fn test_every_fixture_invocation_is_pinned() {
+    let not_runnable = ["imports_helpers.tolk", "rejected_by_compiler_test.tolk"];
+    let mut stated = Vec::new();
+    for entry in std::fs::read_dir(fixtures_dir()).unwrap() {
+        let path: PathBuf = entry.unwrap().path();
+        if path.extension().is_none_or(|x| x != "tolk") {
             continue;
         }
-        // ct-print --strip-paths drops absolute parents but keeps the
-        // file basename; the program field on metadata carries the
-        // canonical target.  When we cross to multi-file fixtures
-        // this loop is what catches a leaked path.
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let invocations = recorded_invocations(&path);
+        if not_runnable.contains(&file.as_str()) {
+            assert!(invocations.is_empty());
+            continue;
+        }
+        assert!(!invocations.is_empty(), "{file} states no invocation");
+        for flags in invocations {
+            stated.push((file.clone(), flags.join(" ")));
+        }
+    }
+    for (file, flags) in &stated {
         assert!(
-            prog.ends_with(&*want),
-            "metadata.program {prog} must end with {want}"
+            PINS.iter().any(|p| p.file == file && p.flags == flags),
+            "{file} {flags} is not pinned"
+        );
+    }
+    for p in PINS {
+        assert!(
+            stated.iter().any(|(f, fl)| f == p.file && fl == p.flags),
+            "{} {} is pinned but not stated in the fixture's header",
+            p.file,
+            p.flags
         );
     }
 }
 
-// --- type_aliases_casting_test.tolk ---------------------------------------
-
-/// Records `type_aliases_casting_test.tolk` and pins Tolk's
-/// `type Coins = int;` alias plus the `<expr> as <T>` cast.  Real-world
-/// Tolk contracts wrap every numeric domain in an alias (`Coins`,
-/// `Workchain`, `MessageFlags`, …) and use `as` pervasively to move
-/// values across alias boundaries.  Spec-compliant recording leaves
-/// the underlying `Int` ValueRecord untouched (alias is a value-level
-/// no-op) and emits no spurious extra step for the cast itself — so
-/// the per-line step count matches the var-binding count exactly.
-#[test]
-fn test_type_aliases_casting_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_type_aliases_casting_test_via_ct_print_full",
-        "type_aliases_casting_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "main", "compute", "route", "pay"]
-    );
-
-    let counts = &doc["counts"];
-    // 11 steps:
-    //   2 outer (toplevel pre-line + main dispatch)
-    //   compute (1 return) = 1
-    //   route (2 var bindings + return + helper-arg-bind step for pay) = 4
-    //   pay (3 var bindings + return) = 4
-    //   = 2 + 1 + 4 + 4 = 11.
-    assert_eq!(counts["steps"].as_u64(), Some(11), "steps; counts={counts}");
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 11 steps + 4 call_entry + 4 call_exit = 19 events.
-    assert_eq!(events.len(), 19, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "route".to_string(),
-            "pay".to_string(),
-        ],
-    );
-    // Re-pinned against trace-format-nim's same-step call_exit LIFO
-    // ordering (ct_print fix 2cd1a10).  compute calls route, route calls
-    // pay, so the nesting is <toplevel> → compute → route → pay and
-    // LIFO exits surface innermost-first: pay, then route, then
-    // compute, then the root frame.
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "pay".to_string(),
-            "route".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-step (varname, i64) trail.  Aliases (`Coins`, `Workchain`)
-    // pass through as plain Int; the `as Coins` / `as Workchain` casts
-    // are value-level no-ops so the underlying integer round-trips
-    // exactly.  pay(100) = 100 - 5 = 95; route() = 95 + 0 = 95.
-    //
-    // Source-order trail: route() binds `wc` first; then the call to
-    // pay(100) descends into the body, binding the formal `msg_value`
-    // and the locals `balance`, `fee`, `net`; control returns and
-    // `paid` / `combined` close out route()'s body.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            // route(): wc bound first.
-            ("wc".into(), 0),
-            // pay() body: msg_value bound via param, then balance/fee/net.
-            ("msg_value".into(), 100),
-            ("balance".into(), 100),
-            ("fee".into(), 5),
-            ("net".into(), 95),
-            // back in route(): paid (helper return), then combined.
-            ("paid".into(), 95),
-            ("combined".into(), 95),
-        ],
-    );
-
-    // Return values: pay -> 95, route -> 95, compute -> 95.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    // Same-step call_exit LIFO ordering (ct_print fix 2cd1a10): the
-    // return-value vector follows observed_exit_sequence above —
-    // innermost-first pay → route → compute.
-    assert_eq!(
-        returns,
-        vec![
-            ("pay".into(), 95),
-            ("route".into(), 95),
-            ("compute".into(), 95),
-        ],
-    );
-}
-
-// --- string_literals_test.tolk --------------------------------------------
-
-/// Records `string_literals_test.tolk` and pins Tolk's string-literal
-/// surface: `"abc"` UTF-8 text literals and `0x"abcd"` hex slice
-/// literals.  Spec-compliant recording surfaces each binding as a
-/// `ValueRecord::Raw` whose payload distinguishes the two encodings:
-/// text literals render as `Slice<text> "abc"` and hex literals as
-/// `Slice<hex> 0x"abcd"`, so a downstream consumer can tell the two
-/// flavours apart even though both share the `Raw` wrapper.  Also
-/// pins that the recorder tolerates `;;` (FunC double-semicolon)
-/// single-line comments at the top level.
-#[test]
-fn test_string_literals_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_string_literals_test_via_ct_print_full",
-        "string_literals_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(
-        functions,
-        // `<toplevel>` is the call tree's root, registered by the
-        // writer's `start` — see the "`<toplevel>` root frame" note above.
-        vec![
-            "<toplevel>",
-            "main",
-            "compute",
-            "build_text_slice",
-            "build_hex_slice"
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // 3 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "compute".to_string(),
-            "build_text_slice".to_string(),
-            "build_hex_slice".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "build_text_slice".to_string(),
-            "build_hex_slice".to_string(),
-            "compute".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // Per-step (varname, kind, payload-prefix) trail.  Both literal
-    // flavours land as `Raw` (the `kind` field) but the `r:` payload
-    // prefix differs by encoding so the trace pins each flavour.
-    // `t` and `h` re-bind the helpers' return values inside compute,
-    // so each flavour appears twice in the trail.
-    let raw_payloads: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter_map(|v| {
-            let name = v["varname"].as_str()?.to_string();
-            let kind = v["value"]["kind"].as_str()?;
-            if kind != "Raw" {
-                return None;
-            }
-            let r = v["value"]["r"].as_str()?.to_string();
-            Some((name, r))
-        })
-        .collect();
-    assert_eq!(
-        raw_payloads,
-        vec![
-            // build_text_slice body: `var s = "abc";`.
-            ("s".into(), "Slice<text> \"abc\"".into()),
-            // back in compute: `var t = build_text_slice();`.
-            ("t".into(), "Slice<text> \"abc\"".into()),
-            // build_hex_slice body: `var s = 0x"abcd";`.
-            ("s".into(), "Slice<hex> 0x\"abcd\"".into()),
-            // back in compute: `var h = build_hex_slice();`.
-            ("h".into(), "Slice<hex> 0x\"abcd\"".into()),
-        ],
-    );
-
-    // ----- Return values ----------------------------------------------
-    // build_text_slice returns the text literal; build_hex_slice
-    // returns the hex literal; compute returns Int 0.
-    let returns: Vec<(String, String)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            let kind = rv["kind"].as_str().expect("return value kind").to_string();
-            let payload = match kind.as_str() {
-                "Raw" => rv["r"].as_str().expect("Raw.r").to_string(),
-                "Int" => rv["i"].as_i64().expect("Int.i").to_string(),
-                _ => panic!(
-                    "unexpected return value kind {kind:?} on {}; got {}",
-                    e["function"], rv
-                ),
-            };
-            (
-                e["function"].as_str().expect("function").to_string(),
-                payload,
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("build_text_slice".into(), "Slice<text> \"abc\"".into()),
-            ("build_hex_slice".into(), "Slice<hex> 0x\"abcd\"".into()),
-            ("compute".into(), "0".into()),
-        ],
-    );
-}
-
-// --- address_coins_test.tolk ---------------------------------------------
-
-/// Records `address_coins_test.tolk` and pins Tolk's TON-specific
-/// `address` and `coin` domain-type surfaces.  Spec-compliant
-/// recording surfaces:
-///   * `coin` formals (`myBalance: coin`, `msgValue: coin`) lift to
-///     `ValueRecord::Int` with a `coin`-tagged `type_id` distinct
-///     from the generic `int` type_id, so consumers can route on
-///     the type before formatting the value as nanoton / TON;
-///   * `cell` / `slice` formals lift to the existing `Cell` / `Slice`
-///     `ValueRecord::Raw` shapes (the recorder seeds the entry-point
-///     `cell` actual with a payload of `[51966]` so the body's
-///     `loadAddress` can read a meaningful sender hash);
-///   * `var sender: address = sender_slice.loadAddress();` lifts to
-///     a structured `ValueRecord::Struct` carrying two integer fields
-///     (workchain + hash).  This is the M10 deliverable: `address`
-///     surfaces as `Struct{wc, hash}`, NOT as the bare Int the
-///     pre-this-fixture recorder produced.
-#[test]
-fn test_address_coins_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_address_coins_test_via_ct_print_full",
-        "address_coins_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // Function-table population order: `<toplevel>` is the call tree's
-    // root, registered by the writer's `start` (see the "`<toplevel>`
-    // root frame" note above).  `onInternalMessage` is the entry-point
-    // hook (merged into <toplevel> so it doesn't appear as a regular
-    // call) and `handle_message` is its single delegate.
-    // `onInternalMessage` registers first among the program's own
-    // functions by virtue of being the entry-point.
-    assert_eq!(
-        functions,
-        vec!["<toplevel>", "onInternalMessage", "handle_message"]
-    );
-
-    let counts = &doc["counts"];
-    // Step inventory:
-    //   1 outer pre-line
-    //   1 onInternalMessage(merged)/handle_message param-intro
-    //   3 handle_message body (sender_slice, sender, combined)
-    //   1 onInternalMessage body (processed)
-    //   1 onInternalMessage return-line
-    //   = 7
-    assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    // Two calls: the `<toplevel>` root frame and `handle_message`
-    // (onInternalMessage merges into <toplevel> via the entry-point arm
-    // and does not register a call).
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 7 steps + 2 call_entry + 2 call_exit = 11 events.
-    assert_eq!(events.len(), 11, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "handle_message".to_string()],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec!["handle_message".to_string(), "<toplevel>".to_string()],
-    );
-
-    // ----- call_entry args -----------------------------------------------
-    // Pin the formal-actual binding shape: `coin` formals surface as
-    // tagged Ints (kind == "Int"), `cell`/`slice` formals surface as
-    // their existing Raw envelopes.  Both `coin` formals share the
-    // same `type_id` (the lazily-registered "coin" slot) — distinct
-    // from the generic `int` slot used by ordinary integer locals.
-    let call_entry = events
-        .iter()
-        .find(|e| e["kind"] == "call_entry" && e["function"] == "handle_message")
-        .expect("handle_message call_entry");
-    let args = call_entry["args"].as_array().expect("args array");
-    assert_eq!(args.len(), 4, "handle_message has 4 formals");
-
-    let arg_summary: Vec<(String, String, Option<i64>, Option<String>)> = args
-        .iter()
-        .map(|a| {
-            let name = a["varname"].as_str().expect("varname").to_string();
-            let v = &a["value"];
-            let kind = v["kind"].as_str().expect("kind").to_string();
-            let i = v["i"].as_i64();
-            let r = v["r"].as_str().map(|s| s.to_string());
-            (name, kind, i, r)
-        })
-        .collect();
-    assert_eq!(
-        arg_summary,
-        vec![
-            ("myBalance".into(), "Int".into(), Some(1_000_000_000), None),
-            ("msgValue".into(), "Int".into(), Some(1_000_000_000), None),
-            (
-                "msgFull".into(),
-                "Raw".into(),
-                None,
-                Some("Cell([51966])".into()),
-            ),
-            (
-                "msgBody".into(),
-                "Raw".into(),
-                None,
-                Some("Slice([]) @0/r0".into()),
-            ),
-        ],
-    );
-
-    // The two `coin` formals share a single `type_id`; the `cell`
-    // and `slice` formals carry their own distinct Raw type_ids.
-    // All three of {coin, cell, slice} differ from the generic
-    // `int` slot (type_id 0).
-    let coin_type_id = args[0]["value"]["type_id"].as_u64().expect("coin type_id");
-    let coin_type_id_2 = args[1]["value"]["type_id"]
-        .as_u64()
-        .expect("coin type_id 2");
-    let cell_type_id = args[2]["value"]["type_id"].as_u64().expect("cell type_id");
-    let slice_type_id = args[3]["value"]["type_id"].as_u64().expect("slice type_id");
-    assert_eq!(
-        coin_type_id, coin_type_id_2,
-        "both coin formals share type_id"
-    );
-    assert_ne!(coin_type_id, 0, "coin type_id must differ from generic int");
-    assert_ne!(cell_type_id, slice_type_id, "cell vs slice are distinct");
-    assert_ne!(coin_type_id, cell_type_id, "coin vs cell are distinct");
-    assert_ne!(coin_type_id, slice_type_id, "coin vs slice are distinct");
-
-    // ----- Per-step (varname, kind) trail --------------------------------
-    let var_kinds: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_kinds,
-        vec![
-            // handle_message param-intro step lists all 4 formals.
-            ("myBalance".into(), "Int".into()),
-            ("msgValue".into(), "Int".into()),
-            ("msgFull".into(), "Raw".into()),
-            ("msgBody".into(), "Raw".into()),
-            // sender_slice: msgFull.beginParse() -> Slice with the
-            // cell's int payload re-cursored.
-            ("sender_slice".into(), "Raw".into()),
-            // sender: loadAddress() lifted to address (Struct{wc,hash}).
-            ("sender".into(), "Struct".into()),
-            // combined: myBalance + msgValue (coin + coin -> Int).
-            ("combined".into(), "Int".into()),
-            // back in onInternalMessage body.
-            ("processed".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Pin the address Struct payload --------------------------------
-    let sender = find_var_value(&doc, "sender", "Struct");
-    let sender_fields = sender["field_values"]
-        .as_array()
-        .expect("Struct field_values");
-    assert_eq!(sender_fields.len(), 2, "address has 2 fields (wc, hash)");
-    // workchain == 0 (the entry-arg synthesiser seeds workchain=0).
-    assert_eq!(sender_fields[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(sender_fields[0]["i"].as_i64(), Some(0));
-    // hash == 51966 (== 0xCAFE, the synthesised cell payload's first
-    // int that `loadAddress` consumes).
-    assert_eq!(sender_fields[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(sender_fields[1]["i"].as_i64(), Some(51966));
-
-    // ----- Pin the sender_slice Raw payload ------------------------------
-    // After beginParse the slice carries the cell's int payload at
-    // cursor position 0.  loadAddress() advances the cursor — but
-    // the binding step records the slice BEFORE the load, so it
-    // must read `Slice([51966]) @0/r0`.
-    let sender_slice_raw: Vec<String> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "sender_slice")
-        .filter_map(|v| v["value"]["r"].as_str().map(|s| s.to_string()))
-        .collect();
-    assert_eq!(sender_slice_raw, vec!["Slice([51966]) @0/r0".to_string()]);
-
-    // ----- combined / processed values -----------------------------------
-    let combined_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "combined" || v["varname"] == "processed")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(
-        combined_vals,
-        vec![2_000_000_000, 2_000_000_000],
-        "combined = myBalance(1e9) + msgValue(1e9) = 2e9; processed mirrors return"
-    );
-
-    // ----- Return value pin ----------------------------------------------
-    let exit = events
-        .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "handle_message")
-        .expect("handle_message call_exit");
-    assert_eq!(exit["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(
-        exit["return_value"]["i"].as_i64(),
-        Some(2_000_000_000),
-        "handle_message returns combined"
-    );
-}
-
-// --- tvm_primitives_test.tolk --------------------------------------------
-
-/// Records `tvm_primitives_test.tolk` and pins Tolk's TVM context
-/// primitives backed by continuation register c7: `now()` (block
-/// timestamp), `myBalance()` (contract balance), `msgSender()`
-/// (incoming message origin), `myAddress()` (this contract's
-/// address).  Spec-compliant recording surfaces:
-///   * `now()` -> `Int` (the recorder's deterministic c7 model
-///     returns 1_700_000_000),
-///   * `myBalance()` -> tagged `Int` (`coin` type_id; value
-///     2_000_000_000 = 2 TON in nanoton),
-///   * `msgSender()` -> `Struct{wc, hash}` (`address` shape;
-///     workchain=0, hash=0xCAFE = 51966),
-///   * `myAddress()` -> `Struct{wc, hash}` (`address` shape;
-///     workchain=0, hash=0xBEEF = 48879).
-/// Crucially each value comes from the recorder's TVM-context model
-/// (deterministic but non-zero); a primitive that returned a
-/// zero-default placeholder would be a real recorder regression.
-#[test]
-fn test_tvm_primitives_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_tvm_primitives_test_via_ct_print_full",
-        "tvm_primitives_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(functions, vec!["<toplevel>", "main", "read_context"]);
-
-    let counts = &doc["counts"];
-    // Step inventory:
-    //   1 outer pre-line
-    //   1 main dispatch step
-    //   read_context: 5 var bindings (ts, bal, sender, here, summary)
-    //                 + 1 return-line step  -- but the return line is
-    //                 *inside* the function body and emits its own
-    //                 step.
-    //   = 1 + 1 + 5 + 1 = 8.
-    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
-    // 1 program call + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    let events = doc["events"].as_array().expect("events array");
-    // 8 steps + 2 call_entry + 2 call_exit = 12 events.
-    assert_eq!(events.len(), 12, "events.len()");
-    assert_step_indices_monotonic(&doc);
-
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "read_context".to_string()],
-    );
-
-    // ----- Per-step (varname, kind) trail --------------------------------
-    let var_kinds: Vec<(String, String)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("kind").to_string(),
-                    )
-                })
-        })
-        .collect();
-    assert_eq!(
-        var_kinds,
-        vec![
-            ("ts".into(), "Int".into()),
-            ("bal".into(), "Int".into()),
-            ("sender".into(), "Struct".into()),
-            ("here".into(), "Struct".into()),
-            ("summary".into(), "Int".into()),
-        ],
-    );
-
-    // ----- Pin each primitive's deterministic c7 value -------------------
-    let int_vals: Vec<(String, i64)> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["value"]["kind"].as_str() == Some("Int"))
-        .map(|v| {
-            (
-                v["varname"].as_str().expect("varname").to_string(),
-                v["value"]["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        int_vals,
-        vec![
-            ("ts".into(), 1_700_000_000),
-            ("bal".into(), 2_000_000_000),
-            // summary = ts + bal = 1.7e9 + 2.0e9 = 3.7e9.
-            ("summary".into(), 3_700_000_000),
-        ],
-    );
-
-    // ----- coin's type_id is distinct from the generic int slot ---------
-    // Pull the coin-tagged value's type_id (from the `bal` binding)
-    // and compare against the int-tagged value's type_id (from `ts`).
-    let ts_type_id = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .find(|v| v["varname"] == "ts")
-        .map(|v| v["value"]["type_id"].as_u64().expect("ts type_id"))
-        .expect("ts var entry");
-    let bal_type_id = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .find(|v| v["varname"] == "bal")
-        .map(|v| v["value"]["type_id"].as_u64().expect("bal type_id"))
-        .expect("bal var entry");
-    assert_ne!(
-        ts_type_id, bal_type_id,
-        "coin's value type_id must differ from int's value type_id"
-    );
-
-    // ----- Pin each address Struct's payload -----------------------------
-    // `sender` (msgSender): workchain=0, hash=0xCAFE = 51966.
-    let sender = find_var_value(&doc, "sender", "Struct");
-    let sf = sender["field_values"].as_array().expect("sender fields");
-    assert_eq!(sf.len(), 2, "address has 2 fields (wc, hash)");
-    assert_eq!(sf[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(sf[0]["i"].as_i64(), Some(0));
-    assert_eq!(sf[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(sf[1]["i"].as_i64(), Some(51966));
-
-    // `here` (myAddress): workchain=0, hash=0xBEEF = 48879.
-    let here = find_var_value(&doc, "here", "Struct");
-    let hf = here["field_values"].as_array().expect("here fields");
-    assert_eq!(hf.len(), 2);
-    assert_eq!(hf[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(hf[0]["i"].as_i64(), Some(0));
-    assert_eq!(hf[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(hf[1]["i"].as_i64(), Some(48879));
-
-    // sender and here MUST decode to distinct hashes (they come from
-    // different primitives).
-    assert_ne!(
-        sf[1]["i"].as_i64(),
-        hf[1]["i"].as_i64(),
-        "msgSender and myAddress must yield distinct addresses",
-    );
-
-    // ----- Return value pin ----------------------------------------------
-    let exit = events
-        .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "read_context")
-        .expect("read_context call_exit");
-    assert_eq!(exit["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(exit["return_value"]["i"].as_i64(), Some(3_700_000_000));
-}
-
-// --- multi_message_dispatch_test.tolk ------------------------------------
-
-/// Records `multi_message_dispatch_test.tolk` and pins the
-/// recorder's multi-message simulation.  Spec-compliant recording:
-///   * recognises the `// @recorder:messages <op0> <op1> ...`
-///     source-level directive and re-invokes `onInternalMessage`
-///     once per op_code (the fixture declares three: 0x01, 0x02,
-///     0x03);
-///   * threads each op_code into the synthesised `msgBody: slice`
-///     so the body's `op = msgBody.loadInt(32)` dispatch routes
-///     through a different branch on each call (`handle_deposit`,
-///     `handle_withdraw`, `handle_query`);
-///   * emits one trace segment per message — the first message
-///     merges into <toplevel> (same constraint as the single-shot
-///     entry-point arm), so its `onInternalMessage` body steps
-///     surface at depth 0; the second and third messages run as
-///     regular non-entry-point calls and open their own
-///     `onInternalMessage` call_entry / call_exit pairs.
-///
-/// The strict pin checks:
-///   * exactly 5 calls (one per branch helper, plus two repeat
-///     `onInternalMessage` entries),
-///   * the per-message `op` binding cycles through `[1, 2, 3]`,
-///   * each branch helper fires exactly once with the matching
-///     op_code as its actual,
-///   * the `onInternalMessage` return value cycles through
-///     `[101, 202, 303]` (one per branch's `<op> + N00`).
-#[test]
-fn test_multi_message_dispatch_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
-        "test_multi_message_dispatch_test_via_ct_print_full",
-        "multi_message_dispatch_test.tolk",
-    ) else {
-        return;
-    };
-
-    assert_metadata_program_ends_with(&doc, &source_path);
-
-    let functions: Vec<&str> = doc["functions"]
-        .as_array()
-        .expect("functions array")
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    // Encounter order: `<toplevel>` — the call tree's root, registered
-    // by the writer's `start` (see the "`<toplevel>` root frame" note
-    // above) — then onInternalMessage (entry-point), then the three
-    // branch helpers in the order their respective if/else arms are
-    // taken across the three messages (deposit, withdraw, query).
-    assert_eq!(
-        functions,
-        vec![
-            "<toplevel>",
-            "onInternalMessage",
-            "handle_deposit",
-            "handle_withdraw",
-            "handle_query",
-        ],
-    );
-
-    let counts = &doc["counts"];
-    // Six calls: the `<toplevel>` root frame + 3 branch helpers + 2
-    // repeat `onInternalMessage` entries (msg 1 merges into <toplevel>
-    // so only msgs 2 and 3 open a regular call_entry).
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    assert_eq!(
-        counts["io_events"].as_u64(),
-        Some(0),
-        "io_events; counts={counts}"
-    );
-
-    assert_step_indices_monotonic(&doc);
-
-    // ----- call sequence pin --------------------------------------------
-    // The `<toplevel>` root frame opens first.  The first message
-    // merges into it (no onInternalMessage call_entry) → branch helper
-    // enters at depth 0.  Second and third messages each open an
-    // onInternalMessage call_entry → branch helper enters as a child.
-    assert_eq!(
-        observed_call_sequence(&doc),
-        vec![
-            "<toplevel>".to_string(),
-            "handle_deposit".to_string(),
-            "onInternalMessage".to_string(),
-            "handle_withdraw".to_string(),
-            "onInternalMessage".to_string(),
-            "handle_query".to_string(),
-        ],
-    );
-    assert_eq!(
-        observed_exit_sequence(&doc),
-        vec![
-            "handle_deposit".to_string(),
-            "handle_withdraw".to_string(),
-            "onInternalMessage".to_string(),
-            "handle_query".to_string(),
-            "onInternalMessage".to_string(),
-            "<toplevel>".to_string(),
-        ],
-    );
-
-    // ----- per-message op binding pin -----------------------------------
-    // The `op` local binds once per message; across the three
-    // dispatches its value cycles through [1, 2, 3] in source
-    // order.
-    let op_vals: Vec<i64> = doc["events"]
-        .as_array()
-        .expect("events")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "op")
-        .map(|v| v["value"]["i"].as_i64().expect("op Int.i"))
-        .collect();
-    assert_eq!(op_vals, vec![1, 2, 3], "op cycles through [1, 2, 3]");
-
-    // ----- branch-helper actuals pin ------------------------------------
-    // Each branch helper's `amount` formal binds to the matching
-    // op_code on its single dispatch.  The `amount` step lives
-    // inside the helper's body; we filter by helper-specific
-    // post-arithmetic locals to identify which message-step sequence
-    // it belongs to.
-    let bumped_vals: Vec<i64> = doc["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "bumped")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(bumped_vals, vec![101], "deposit fires once with op=1");
-
-    let penalty_vals: Vec<i64> = doc["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "penalty")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(penalty_vals, vec![202], "withdraw fires once with op=2");
-
-    let marker_vals: Vec<i64> = doc["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "marker")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(marker_vals, vec![303], "query fires once with op=3");
-
-    // ----- per-call_exit return-value cycle -----------------------------
-    // Returns appear in source/exit order.  The branch helpers each
-    // fire once (101 / 202 / 303); the two repeat `onInternalMessage`
-    // exits return the same value as their inner branch.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
-        .iter()
-        .map(|e| {
-            let rv = &e["return_value"];
-            (
-                e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        returns,
-        vec![
-            ("handle_deposit".into(), 101),
-            ("handle_withdraw".into(), 202),
-            ("onInternalMessage".into(), 202),
-            ("handle_query".into(), 303),
-            ("onInternalMessage".into(), 303),
-        ],
-    );
-}
-
-// ===========================================================================
-// CLI smoke + env-var tests
-// ===========================================================================
-
+/// The CLI records a fixture into a CTFS container.
 #[test]
 fn test_ton_cli_record() {
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
     let out_dir = tmp_dir.path().join("cli-traces");
-    let source_path = test_programs_dir().join("flow_test.tolk");
-
-    // Exercise the canonical CTFS path (post-audit default; CTFS-only
-    // post-2026-05-08).  Invoke the binary directly so the test
-    // exercises the artefact that callers ship.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_codetracer-ton-recorder"))
-        .args([
-            "record",
-            source_path.to_str().unwrap(),
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-        ])
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-ton-recorder"))
+        .arg("record")
+        .arg(fixtures_dir().join("flow_test.tolk"))
+        .args(["--arg", "10", "--arg", "32", "--out-dir"])
+        .arg(&out_dir)
         .env_remove("CODETRACER_TON_RECORDER_DISABLED")
         .env_remove("CODETRACER_TON_RECORDER_OUT_DIR")
         .output()
@@ -4390,5 +877,36 @@ fn test_ton_cli_record() {
         "record should succeed, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_valid_ct_file(&out_dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("TVM exit code 0, 8 VM steps"),
+        "the CLI reports the execution: {stderr}"
+    );
+    let ct: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ct"))
+        .collect();
+    assert_eq!(ct.len(), 1, "one .ct container");
+    assert_eq!(&std::fs::read(&ct[0]).unwrap()[..5], &CTFS_MAGIC);
+}
+
+/// The CLI's `check` runs the oracle and reports agreement.
+#[test]
+fn test_ton_cli_check() {
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-ton-recorder"))
+        .arg("check")
+        .arg(fixtures_dir().join("flow_test.tolk"))
+        .args(["--arg", "10", "--arg", "32"])
+        .output()
+        .expect("failed to run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "agreement on all 8 steps (tycho-vm 8, node 8)"
+    );
 }

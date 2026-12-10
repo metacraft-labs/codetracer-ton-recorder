@@ -144,6 +144,9 @@ pub struct TraceBuilder<'a> {
     summary: TraceSummary,
     /// The last step written: file, line and frame depth.
     last_step: Option<(usize, i64, usize)>,
+    /// Slots renamed between two stack layouts at the current position
+    /// (old, new).
+    renames: Vec<(i64, i64)>,
 }
 
 impl<'a> TraceBuilder<'a> {
@@ -156,6 +159,7 @@ impl<'a> TraceBuilder<'a> {
             types: HashMap::new(),
             summary: TraceSummary::default(),
             last_step: None,
+            renames: Vec::new(),
         }
     }
 
@@ -213,6 +217,7 @@ impl<'a> TraceBuilder<'a> {
         let Some((cont, offset)) = self.resolver.resolve(&self.debug.positions, &step.pos) else {
             return;
         };
+        self.renames.clear();
         let ids: Vec<u32> = self.debug.positions.at(&cont, offset).to_vec();
         if ids.is_empty() {
             return;
@@ -239,7 +244,20 @@ impl<'a> TraceBuilder<'a> {
                 self.flush_pending_call(step, layout.as_deref());
             }
             match mark {
-                Mark::Stack { slots } => layout = Some(slots),
+                Mark::Stack { slots } => {
+                    // Two layouts at one position describe one physical
+                    // stack: a slot renamed between them (a variable that
+                    // becomes the return value) still holds the same value
+                    // here, so it can be found through the rename.
+                    if let Some(prev) = layout.as_ref().filter(|p| p.len() == slots.len()) {
+                        for (old, new) in prev.iter().zip(&slots) {
+                            if old != new {
+                                self.renames.push((*old, *new));
+                            }
+                        }
+                    }
+                    layout = Some(slots)
+                }
                 Mark::EnterFun {
                     f_idx,
                     is_builtin,
@@ -473,8 +491,20 @@ impl<'a> TraceBuilder<'a> {
         let base = step.stack.len() - layout.len();
         let mut items = Vec::with_capacity(slots.len());
         for slot in slots {
-            let i = layout.iter().rposition(|s| s == slot)?;
-            items.push(step.stack[base + i].clone());
+            let mut slot = *slot;
+            let mut i = layout.iter().rposition(|s| *s == slot);
+            // Follow renames made at this position (never across steps).
+            for _ in 0..self.renames.len() {
+                if i.is_some() {
+                    break;
+                }
+                let Some(&(_, new)) = self.renames.iter().find(|(old, _)| *old == slot) else {
+                    break;
+                };
+                slot = new;
+                i = layout.iter().rposition(|s| *s == slot);
+            }
+            items.push(step.stack[base + i?].clone());
         }
         Some(values::decode(self.debug, ty, &items))
     }

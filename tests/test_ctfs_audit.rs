@@ -17,7 +17,7 @@
 //! ("Convention compliance follow-up — 2026-05-08") for the full
 //! record.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use codetracer_trace_writer_nim::NimTraceReaderHandle;
 
@@ -31,6 +31,18 @@ const CTFS_MAGIC: [u8; 5] = [0xC0, 0xDE, 0x72, 0xAC, 0xE2];
 /// Path to the bundled Tolk fixture used across audit tests.
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-programs/tolk/flow_test.tolk")
+}
+
+/// Record `flow_test.tolk` with the arguments its header states.
+fn record_flow_test(out_dir: &Path) {
+    let options = codetracer_ton_recorder::recorder::RecordOptions {
+        args: vec![10.into(), 32.into()],
+        ..Default::default()
+    };
+    let outcome =
+        codetracer_ton_recorder::recorder::record_with(&fixture_path(), out_dir, &options)
+            .expect("record should succeed");
+    assert_eq!(outcome.exit_code, 0, "flow_test runs to completion");
 }
 
 /// Locate the single `.ct` file produced by a recorder run.
@@ -93,8 +105,7 @@ fn ctfs_writer_produces_ct_container() {
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    codetracer_ton_recorder::recorder::record(&fixture_path(), &out_dir)
-        .expect("record should succeed");
+    record_flow_test(&out_dir);
 
     let ct_path = locate_ct_file(&out_dir);
     let bytes = std::fs::read(&ct_path).expect("read .ct");
@@ -110,33 +121,25 @@ fn ctfs_writer_produces_ct_container() {
     );
 }
 
-/// Audit (c): the call-arg staging path introduced in this audit
-/// (`TraceWriter::arg(param_name, NONE_VALUE)` per declared formal
-/// parameter) does not regress the size or magic of the canonical
-/// CTFS container.  The bundled fixture has a no-arg `compute()` and
-/// a no-arg `main()`, so this is primarily a structural-smoke test
-/// asserting that the staging branch still produces a valid file
-/// even when there are no params to stage.
-///
-/// When the Tolk parser is extended to accept arg-passing call sites
-/// (open follow-up in AUDIT-CTFS-2026-05.md), this test should be
-/// upgraded to also assert that staged arg values appear on the
-/// `CallRecord.args` slice once the read-side helper lands.
+/// Audit (c): registering calls with their arguments does not regress the
+/// size or magic of the canonical CTFS container. The fixture is recorded
+/// with arguments (`main(10, 32)` calling `compute(10, 32)`), so both calls
+/// carry argument values; the values themselves are pinned through
+/// `ct-print --full` in `tests/test_cli.rs` and `tests/test_tracer.rs`.
 #[test]
 fn call_arg_staging_does_not_empty_trace() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    codetracer_ton_recorder::recorder::record(&fixture_path(), &out_dir)
-        .expect("record should succeed");
+    record_flow_test(&out_dir);
 
     let ct_path = locate_ct_file(&out_dir);
     let bytes = std::fs::read(&ct_path).expect("read .ct");
     assert_eq!(&bytes[..5], &CTFS_MAGIC);
     assert!(
         bytes.len() >= 64,
-        ".ct file should remain materially populated post-arg-staging; got {} bytes",
+        ".ct file should remain materially populated with call arguments; got {} bytes",
         bytes.len()
     );
 }
