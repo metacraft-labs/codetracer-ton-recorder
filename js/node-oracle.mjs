@@ -5,9 +5,10 @@
 //
 // Reads one JSON request on stdin:
 //   { codeBoc64, dataBoc64, methodId, stack: [item, ...], gasLimit,
-//     unixTime, balance, addressHex, globalVersion }
+//     unixTime, balance, addressHex, globalVersion, verbosity? }
 // where an item is { type: "int", value: "<int>" } or
-// { type: "cell" | "slice", boc64 }, bottom of the stack first.
+// { type: "cell" | "slice", boc64 }, bottom of the stack first, and
+// verbosity is a sandbox log level (default full_location_stack_verbose).
 // Writes one JSON document on stdout:
 //   { success, exitCode, gasUsed, vmLog, error? }
 import { Executor, defaultConfig } from '@ton/sandbox';
@@ -41,7 +42,7 @@ const res = await executor.runGetMethod({
     ? { type: 'int', value: BigInt(item.value) }
     : { type: item.type, cell: Cell.fromBase64(item.boc64) })),
   config: configAtVersion(req.globalVersion),
-  verbosity: 'full_location_stack_verbose',
+  verbosity: req.verbosity ?? 'full_location_stack_verbose',
   address: new Address(0, Buffer.from(req.addressHex, 'hex')),
   unixTime: req.unixTime,
   balance: BigInt(req.balance),

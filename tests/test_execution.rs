@@ -258,6 +258,7 @@ fn oracle_corpus() -> Vec<(PathBuf, RecordOptions, String)> {
 #[test]
 fn test_the_oracle_runs_and_can_disagree() {
     let mut tuple_arms = 0;
+    let mut compact_arms = 0;
     let mut exception_arms = 0;
     for (program, options, label) in oracle_corpus() {
         let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
@@ -280,6 +281,45 @@ fn test_the_oracle_runs_and_can_disagree() {
             "every node step reports either its gas or the exception it raised"
         );
         assert!(clean.steps_compared >= 3, "{label}: {clean}");
+        // A step whose full log line was cut is compared at the node's
+        // compact log level instead, so no stack is left half compared.
+        assert_eq!(clean.partial_stacks, 0, "{label}: {clean}");
+        let compact_steps = node.steps.iter().filter(|s| s.compact).count();
+        assert_eq!(clean.compact_stacks, compact_steps, "{label}: {clean}");
+        compact_arms += compact_steps.min(1);
+
+        // Where the node's line was cut: if it were left cut, the step is
+        // reported as only partially compared, apart from full agreement.
+        if let Some(c) = node.steps.iter().position(|s| s.compact) {
+            let mut cut = node.clone();
+            cut.steps[c].compact = false;
+            cut.steps[c].stack_truncated = true;
+            cut.steps[c].stack = observed.steps[c]
+                .stack
+                .iter()
+                .take(1)
+                .map(oracle::normalize_ours)
+                .collect();
+            let report = oracle::compare(&observed.steps, &run, &cut);
+            assert!(report.agrees(), "{label}: {report}");
+            assert_eq!(report.partial_stacks, 1, "{label}: {report}");
+            assert!(
+                report.to_string().contains("1 only partially"),
+                "{label}: {report}"
+            );
+
+            // And a defect in a step compared at the compact level is caught.
+            let mut defective = observed.steps.clone();
+            defective[c]
+                .stack
+                .insert(0, tycho_vm::SafeRc::new_dyn_value(BigInt::from(424242)));
+            let report = oracle::compare(&defective, &run, &node);
+            let d = report
+                .first_disagreement
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: a compact-level defect went unnoticed"));
+            assert_eq!((d.step, d.field), (c, "stack"), "{label}: {report}");
+        }
 
         // The injected case, run alongside: one step's stack changed, at
         // the bottom (a node log line cut short still shows the bottom).
@@ -401,7 +441,14 @@ fn test_the_oracle_runs_and_can_disagree() {
             exception_arms += 1;
         }
     }
-    eprintln!("tuple arms: {tuple_arms}, exception arms: {exception_arms}");
+    eprintln!(
+        "tuple arms: {tuple_arms}, exception arms: {exception_arms}, \
+         runs with compact steps: {compact_arms}"
+    );
+    assert!(
+        compact_arms >= 2,
+        "the corpus has runs whose node log lines are cut"
+    );
     assert!(
         exception_arms >= 2,
         "the corpus has runs in which the VM raises an exception itself"
@@ -577,6 +624,18 @@ fn test_a_caught_exception_is_kept_when_the_commit_fails() {
          contract.setData(nest(depth));\n    return recovered;\n}\n",
     )
     .unwrap();
+    // The node agrees, at its compact log level: at the full one, every
+    // step prints the deep cell whole and the emulator runs out of memory.
+    let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
+    let params = exec_params(&compiled, &args(&[600])).unwrap();
+    let mut observed = CollectSteps::default();
+    let run = execute(&params, &mut observed).unwrap();
+    let node = oracle::run_on_node(&params).unwrap();
+    assert_eq!(node.exit_code, 8);
+    let report = oracle::compare(&observed.steps, &run, &node);
+    assert!(report.agrees(), "{report}");
+    assert_eq!(report.compact_stacks, node.steps.len(), "{report}");
+
     let Some((doc, outcome)) = record_and_print(test, &program, &args(&[600])) else {
         return;
     };
@@ -603,4 +662,53 @@ fn test_a_caught_exception_is_kept_when_the_commit_fails() {
             ),
         ]
     );
+}
+
+/// The node's compact log level, compared over a whole run that holds
+/// cells, builders and slices: each is normalized the same way on both
+/// sides, so the run agrees there too, and a defect is still caught.
+#[test]
+fn test_the_compact_log_level_agrees_and_can_disagree() {
+    let compiled =
+        codetracer_ton_recorder::compile::compile(&fixture("cell_ops_test.tolk")).unwrap();
+    let params = exec_params(&compiled, &args(&[42, 99])).unwrap();
+    let mut observed = CollectSteps::default();
+    let run = execute(&params, &mut observed).unwrap();
+    let node = oracle::run_on_node_compact(&params).unwrap();
+    assert!(node.steps.iter().all(|s| s.compact));
+    let printed: Vec<&String> = node.steps.iter().flat_map(|s| &s.stack).collect();
+    for kind in ["CS~", "BC~", "C:"] {
+        assert!(
+            printed.iter().any(|t| t.starts_with(kind)),
+            "the run puts a {kind} value on the stack"
+        );
+    }
+    let report = oracle::compare(&observed.steps, &run, &node);
+    assert!(report.agrees(), "{report}");
+    assert_eq!(report.compact_stacks, node.steps.len(), "{report}");
+
+    // A slice whose bit range differs is a different slice.
+    let (i, slot) = observed
+        .steps
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| {
+            s.stack
+                .iter()
+                .position(|v| v.as_cell_slice().is_some_and(|c| c.range().size_bits() > 0))
+                .map(|slot| (i, slot))
+        })
+        .expect("a non-empty slice on the stack");
+    let mut shifted = observed.steps.clone();
+    let mut slice = shifted[i].stack[slot].as_cell_slice().unwrap().clone();
+    let mut range = slice.range();
+    range.skip_first(1, 0).unwrap();
+    slice.set_range(range);
+    shifted[i].stack[slot] = tycho_vm::SafeRc::new_dyn_value(slice);
+    let report = oracle::compare(&shifted, &run, &node);
+    let d = report
+        .first_disagreement
+        .as_ref()
+        .expect("a shifted slice noticed");
+    assert_eq!((d.step, d.field), (i, "stack"), "{report}");
 }

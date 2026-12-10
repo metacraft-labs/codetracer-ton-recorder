@@ -23,10 +23,18 @@
 //!    is a BoC of its whole state, `c7` included, which the two VMs build
 //!    differently and the programs under test do not read. A tuple the node
 //!    prints as a Lisp-style list, `(a b …)`, is compared by type only.
-//!    The node cuts a log line at about 128 KiB, which a continuation's
-//!    rendering can reach; on such a step only the values the line still
-//!    holds, from the bottom of the stack, are compared, and the report
-//!    counts these steps;
+//!
+//!    The node's logger cuts every log line at 128 KiB, which a stack
+//!    holding a continuation's BoC reaches, and a run whose stacks hold
+//!    large cells can exhaust the emulator's memory at this log level. Such
+//!    a step (or such a whole run) is compared against the node's compact
+//!    log level (`full_location_stack`) instead, where a cell prints as its
+//!    hash, a builder as its own cell's bits, a slice as its root cell's
+//!    bits with its bit and reference ranges, and a continuation as its
+//!    type: there, cells referenced from a slice or a builder are not
+//!    compared. If the compact line is cut too, only the values before the
+//!    cut are compared. The report counts both kinds of step apart from
+//!    the steps compared in full;
 //! 3. **exception** — the code of an exception the instruction raised
 //!    itself (the node does not report one an explicit `THROW*` raises; its
 //!    effect is in the next step's position and stack);
@@ -68,6 +76,9 @@ pub struct NodeStep {
     /// a continuation's rendering can fill): `stack` holds only the values
     /// before the cut, bottom first.
     pub stack_truncated: bool,
+    /// `stack` is from the node's compact log level (see the module docs),
+    /// normalized as [`normalize_ours_compact`] normalizes ours.
+    pub compact: bool,
 }
 
 /// The node's run of one execution.
@@ -98,8 +109,11 @@ pub struct Report {
     pub steps_compared: usize,
     pub our_steps: usize,
     pub node_steps: usize,
-    /// Steps whose node stack line was truncated, so only the values before
-    /// the cut were compared.
+    /// Steps whose stack was compared at the node's compact log level,
+    /// because its full line was cut or its full log could not be produced.
+    pub compact_stacks: usize,
+    /// Steps whose node stack line was truncated at both levels, so only
+    /// the values before the cut were compared.
     pub partial_stacks: usize,
     pub first_disagreement: Option<Disagreement>,
 }
@@ -119,10 +133,22 @@ impl fmt::Display for Report {
                     "agreement on all {} steps (tycho-vm {}, node {})",
                     self.steps_compared, self.our_steps, self.node_steps
                 )?;
+                if self.compact_stacks > 0 || self.partial_stacks > 0 {
+                    let full = self.steps_compared - self.compact_stacks - self.partial_stacks;
+                    write!(f, "; stacks: {full} compared in full")?;
+                }
+                if self.compact_stacks > 0 {
+                    write!(
+                        f,
+                        ", {} at the node's compact log level (continuations by type, \
+                         slices and builders by their own cell's bits and references)",
+                        self.compact_stacks
+                    )?;
+                }
                 if self.partial_stacks > 0 {
                     write!(
                         f,
-                        "; {} stacks compared only up to the node's truncated log line",
+                        ", {} only partially, up to the node's truncated log line",
                         self.partial_stacks
                     )?;
                 }
@@ -200,6 +226,20 @@ fn split_stack(s: &str) -> Vec<String> {
 
 /// Parse the node's `full_location_stack_verbose` VM log into steps.
 pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
+    parse_log(log, false)
+}
+
+/// Parse the node's compact (`full_location_stack`) VM log into steps.
+pub fn parse_vm_log_compact(log: &str) -> Vec<NodeStep> {
+    parse_log(log, true)
+}
+
+fn parse_log(log: &str, compact: bool) -> Vec<NodeStep> {
+    let normalize = if compact {
+        normalize_node_token_compact
+    } else {
+        normalize_node_token
+    };
     let mut steps: Vec<NodeStep> = Vec::new();
     for line in log.lines() {
         let line = line.trim_end();
@@ -212,12 +252,13 @@ pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
                 items.pop();
             }
             steps.push(NodeStep {
-                stack: items.iter().map(|t| normalize_node_token(t)).collect(),
+                stack: items.iter().map(|t| normalize(t)).collect(),
                 pos: None,
                 instruction: String::new(),
                 gas_after: None,
                 raised: None,
                 stack_truncated: truncated,
+                compact,
             });
         } else if let Some(rest) = line.strip_prefix("code cell hash: ") {
             let mut parts = rest.split_whitespace();
@@ -245,6 +286,84 @@ pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
         }
     }
     steps
+}
+
+/// Normalize one value of the node's compact (`full_location_stack`)
+/// rendering: a cell as its hash, a builder as its own cell's descriptor
+/// and data, a slice as its root cell's descriptor and data with its bit
+/// and reference ranges, a continuation as its type.
+fn normalize_node_token_compact(tok: &str) -> String {
+    if let Some(rest) = tok.strip_prefix("C{") {
+        return format!("C:{}", rest.trim_end_matches('}').to_uppercase());
+    }
+    if let Some(rest) = tok.strip_prefix("BC{") {
+        return format!("BC~{}", rest.trim_end_matches('}').to_uppercase());
+    }
+    if let Some(rest) = tok.strip_prefix("CS{Cell{") {
+        // CS{Cell{<hex>} bits: a..b; refs: c..d}
+        let (hex, ranges) = rest.split_once('}').unwrap_or((rest, ""));
+        let ranges = ranges.trim_end_matches('}');
+        let bits = ranges
+            .split("bits:")
+            .nth(1)
+            .and_then(|r| r.split(';').next())
+            .unwrap_or("")
+            .trim();
+        let refs = ranges.split("refs:").nth(1).unwrap_or("").trim();
+        return format!("CS~{}:{bits}:{refs}", hex.to_uppercase());
+    }
+    if tok.starts_with("Cont{") {
+        return "Cont".into();
+    }
+    if tok == "()" {
+        return "null".into();
+    }
+    if let Some(inner) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return tuple_of(
+            split_stack(inner)
+                .iter()
+                .map(|t| normalize_node_token_compact(t)),
+        );
+    }
+    if tok.starts_with('(') {
+        return LIST.into();
+    }
+    tok.to_string()
+}
+
+/// A cell's descriptor bytes and data, in hex, as the node prints them.
+fn descriptor_and_data(cell: &Cell) -> String {
+    let d = cell.descriptor();
+    format!("{:02X}{:02X}{}", d.d1, d.d2, hex::encode_upper(cell.data()))
+}
+
+/// Normalize one of tycho-vm's stack values the way the node's compact log
+/// level renders it (see [`normalize_node_token_compact`]).
+pub fn normalize_ours_compact(v: &RcStackValue) -> String {
+    if let Some(c) = v.as_cell() {
+        return format!("C:{}", c.repr_hash().to_string().to_uppercase());
+    }
+    if let Some(b) = v.as_cell_builder() {
+        return match b.clone().build() {
+            Ok(c) => format!("BC~{}", descriptor_and_data(&c)),
+            Err(e) => format!("BC~<{e}>"),
+        };
+    }
+    if let Some(s) = v.as_cell_slice() {
+        let r = s.range();
+        return format!(
+            "CS~{}:{}..{}:{}..{}",
+            descriptor_and_data(s.cell()),
+            r.offset_bits(),
+            r.offset_bits() + r.size_bits(),
+            r.offset_refs(),
+            r.offset_refs() + r.size_refs()
+        );
+    }
+    if let Some(items) = v.as_tuple() {
+        return tuple_of(items.iter().map(normalize_ours_compact));
+    }
+    normalize_ours(v)
 }
 
 /// Normalize one of tycho-vm's stack values the way the node's are.
@@ -303,8 +422,46 @@ fn b64(cell: &Cell) -> String {
     base64::engine::general_purpose::STANDARD.encode(Boc::encode(cell))
 }
 
+/// The node's full log level, and its compact one.
+const VERBOSE: &str = "full_location_stack_verbose";
+const COMPACT: &str = "full_location_stack";
+
 /// Run `params` on the node's emulator.
+///
+/// The full log level prints every cell and continuation as a BoC. The
+/// node cuts each log line at 128 KiB, so a step whose stack holds a large
+/// continuation loses the top of its stack, and a run whose stacks hold
+/// large cells can exhaust the emulator's memory. For such steps, or such
+/// a run, the stack is taken from the compact log level instead, and the
+/// steps are marked so (see [`Report`]).
 pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
+    match run_at(params, VERBOSE) {
+        Ok(mut run) => {
+            if run.steps.iter().any(|s| s.stack_truncated) {
+                let compact = run_at(params, COMPACT)?;
+                if compact.steps.len() == run.steps.len() {
+                    for (s, c) in run.steps.iter_mut().zip(compact.steps) {
+                        if s.stack_truncated {
+                            s.stack = c.stack;
+                            s.stack_truncated = c.stack_truncated;
+                            s.compact = true;
+                        }
+                    }
+                }
+            }
+            Ok(run)
+        }
+        Err(full) => run_at(params, COMPACT)
+            .map_err(|compact| eyre!("{full:#}; at the compact log level: {compact:#}")),
+    }
+}
+
+/// Run `params` on the node's emulator at its compact log level only.
+pub fn run_on_node_compact(params: &ExecParams) -> Result<NodeRun> {
+    run_at(params, COMPACT)
+}
+
+fn run_at(params: &ExecParams, verbosity: &str) -> Result<NodeRun> {
     let mut stack = params.initial_stack()?;
     // The node emulator pushes the method id itself.
     stack.pop();
@@ -326,6 +483,7 @@ pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
         "balance": params.balance.to_string(),
         "addressHex": hex::encode(params.address),
         "globalVersion": crate::execution::TVM_VERSION,
+        "verbosity": verbosity,
     });
     let out = run_helper("node-oracle.mjs", &[], request.to_string().as_bytes())?;
     let doc: serde_json::Value =
@@ -334,7 +492,7 @@ pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
         return Err(eyre!("the node emulator failed: {}", doc["error"]));
     }
     Ok(NodeRun {
-        steps: parse_vm_log(doc["vmLog"].as_str().unwrap_or("")),
+        steps: parse_log(doc["vmLog"].as_str().unwrap_or(""), verbosity == COMPACT),
         exit_code: doc["exitCode"]
             .as_i64()
             .and_then(|c| i32::try_from(c).ok())
@@ -351,6 +509,7 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
         steps_compared: 0,
         our_steps: ours.len(),
         node_steps: node.steps.len(),
+        compact_stacks: 0,
         partial_stacks: 0,
         first_disagreement: None,
     };
@@ -399,11 +558,18 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
             ));
             return report;
         }
-        let stack: Vec<String> = o.stack.iter().map(normalize_ours).collect();
+        let stack: Vec<String> = if n.compact {
+            o.stack.iter().map(normalize_ours_compact).collect()
+        } else {
+            o.stack.iter().map(normalize_ours).collect()
+        };
         let comparable = if n.stack_truncated {
             report.partial_stacks += 1;
             stack.len() > n.stack.len() && stacks_match(&stack[..n.stack.len()], &n.stack)
         } else {
+            if n.compact {
+                report.compact_stacks += 1;
+            }
             stacks_match(&stack, &n.stack)
         };
         if !comparable {
