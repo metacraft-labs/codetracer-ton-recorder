@@ -11,3 +11,6 @@ Cargo.lock
 
 # Local Nix flake input overrides (machine-specific; never committed)
 .env
+
+# Node helpers (js/): installed with `npm ci --prefix js`
+js/node_modules/

@@ -85,9 +85,9 @@ struct Cli {
 enum Commands {
     /// Record execution of a Tolk program.
     ///
-    /// Parses the given .tolk source file, evaluates function bodies,
-    /// captures the execution trace, and writes a CTFS trace bundle
-    /// to `--out-dir`.
+    /// Compiles the given .tolk file with the Tolk compiler, executes the
+    /// compiled code on the TVM (tycho-vm) while observing every step, and
+    /// writes the trace of that execution as a CTFS bundle to `--out-dir`.
     Record(RecordArgs),
 
     /// Parse @ton/sandbox vm_logs_full output and produce a CodeTracer trace.
@@ -107,6 +107,16 @@ enum Commands {
 struct RecordArgs {
     /// Path to the Tolk source (.tolk) file.
     program: PathBuf,
+
+    /// The method to run: a get-method name or a method id. Defaults to
+    /// `main` (method id 0).
+    #[arg(long)]
+    method: Option<String>,
+
+    /// An integer argument for the method, in declaration order; repeat for
+    /// several (`--arg 20 --arg 3`).
+    #[arg(long = "arg", allow_negative_numbers = true)]
+    args: Vec<String>,
 
     /// Directory where the trace files will be written.
     ///
@@ -227,7 +237,7 @@ fn record(args: RecordArgs) -> Result<()> {
 
     if recording_disabled() {
         // Pass-through: the TON recorder doesn't run a separate target
-        // process — it parses & evaluates the Tolk source itself — so
+        // process — it compiles and executes the program itself — so
         // disabling recording simply means "don't emit any trace artefacts".
         eprintln!("{ENV_DISABLED} is set; skipping trace recording (no output written).");
         return Ok(());
@@ -239,7 +249,20 @@ fn record(args: RecordArgs) -> Result<()> {
         .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
 
     // 3. Run the recorder (CTFS only)
-    codetracer_ton_recorder::recorder::record(&source_path, &out_dir)?;
+    let options = codetracer_ton_recorder::recorder::RecordOptions {
+        method: args.method,
+        args: args
+            .args
+            .iter()
+            .map(|a| codetracer_ton_recorder::tracer::parse_int_arg(a))
+            .collect::<Result<_>>()?,
+        capture: true,
+    };
+    let outcome = codetracer_ton_recorder::recorder::record_with(&source_path, &out_dir, &options)?;
+    eprintln!(
+        "TVM exit code {}, {} VM steps, {} gas, {} source steps",
+        outcome.exit_code, outcome.vm_steps, outcome.gas_used, outcome.trace_steps
+    );
 
     eprintln!("Trace files written to {}", out_dir.display());
 

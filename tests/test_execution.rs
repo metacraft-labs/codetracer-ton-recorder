@@ -1,0 +1,310 @@
+//! The recorder's trace comes from executing the compiled program.
+//!
+//! These tests record Tolk programs through the recorder's entry point and
+//! assert on the decoded trace (`ct-print --full`), on the instrumented
+//! execution and on the differential oracle:
+//!
+//! * `test_steps_come_from_execution_not_from_a_source_walk` — the step stream
+//!   follows the branch a run-time argument selects, a program the Tolk
+//!   compiler rejects yields no trace, and with the capture path switched off
+//!   the same run yields no steps at all.
+//! * `test_the_oracle_runs_and_can_disagree` — the observed execution agrees
+//!   step by step with the TON node's own emulator over the fixture corpus,
+//!   and a single injected step defect is reported at exactly that step.
+//! * `test_a_cell_that_cannot_be_typed_is_shown_untyped` — a `cell` whose
+//!   contents have no source type is shown raw, a `Cell<Point>` is shown as a
+//!   `Point`.
+//!
+//! No mocks. The Tolk compiler, tycho-vm, the node emulator and `ct-print` all
+//! run for real; a missing one fails the test (the recorder errors, and
+//! `ct-print` follows `CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT`).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use codetracer_ton_recorder::execution::{execute, CollectSteps, ExecParams};
+use codetracer_ton_recorder::oracle;
+use codetracer_ton_recorder::recorder::{record_with, RecordOptions};
+use common::{ct_print_absent, ct_print_path, ct_print_required};
+use num_bigint::BigInt;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-programs/tolk")
+        .join(name)
+}
+
+/// Record `program` with `options` and decode the trace with
+/// `ct-print --full`. `None` only when ct-print is absent and not required
+/// (the helper has printed a `SKIP:` line).
+fn record_and_print(
+    test: &str,
+    program: &Path,
+    options: &RecordOptions,
+) -> Option<(
+    serde_json::Value,
+    codetracer_ton_recorder::recorder::RecordOutcome,
+)> {
+    let ct_print = ct_print_path();
+    if ct_print_absent(test, &ct_print, ct_print_required()) {
+        return None;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let outcome = record_with(program, tmp.path(), options).expect("record should succeed");
+    let ct = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .expect("a .ct container");
+    let out = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct)
+        .output()
+        .expect("run ct-print");
+    assert!(
+        out.status.success(),
+        "ct-print failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some((serde_json::from_slice(&out.stdout).unwrap(), outcome))
+}
+
+fn events(doc: &serde_json::Value) -> &Vec<serde_json::Value> {
+    doc["events"].as_array().expect("events")
+}
+
+/// The program's own steps (those inside a Tolk function, not the writer's
+/// `<toplevel>` root), as (function, line).
+fn program_steps(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] != "<toplevel>")
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap().to_string(),
+                e["line"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The last value a variable was shown with.
+fn last_value<'a>(doc: &'a serde_json::Value, var: &str) -> Option<&'a serde_json::Value> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().into_iter().flatten())
+        .filter(|v| v["varname"] == var)
+        .map(|v| &v["value"])
+        .last()
+}
+
+fn int_of(v: &serde_json::Value) -> i64 {
+    assert_eq!(v["kind"], "Int", "expected an Int, got {v}");
+    v["i"].as_i64().unwrap()
+}
+
+fn args(values: &[i64]) -> RecordOptions {
+    RecordOptions {
+        args: values.iter().map(|&v| BigInt::from(v)).collect(),
+        ..RecordOptions::default()
+    }
+}
+
+#[test]
+fn test_steps_come_from_execution_not_from_a_source_walk() {
+    let test = "test_steps_come_from_execution_not_from_a_source_walk";
+    let program = fixture("branch_on_argument_test.tolk");
+
+    // x = 20: bump gives 46, the branch is taken, y = 45.
+    let Some((taken, outcome)) = record_and_print(test, &program, &args(&[20])) else {
+        return;
+    };
+    assert_eq!(outcome.exit_code, 0);
+    let main = |l| ("main".to_string(), l);
+    let bump = |l| ("bump".to_string(), l);
+    assert_eq!(
+        program_steps(&taken),
+        vec![
+            main(9),
+            bump(4),
+            bump(5),
+            bump(5),
+            bump(6),
+            main(10),
+            main(11),
+            main(11),
+            main(11),
+            main(12),
+            main(12),
+            main(14),
+        ],
+        "the run with x = 20 takes the branch at line 11"
+    );
+    assert_eq!(int_of(last_value(&taken, "y").unwrap()), 45);
+    let exits: Vec<_> = events(&taken)
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] != "<toplevel>")
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap().to_string(),
+                int_of(&e["return_value"]),
+            )
+        })
+        .collect();
+    assert_eq!(exits, vec![("bump".into(), 46), ("main".into(), 45)]);
+
+    // x = 1: bump gives 8, the branch is not taken, y = 8. The source is
+    // the same; only the execution differs.
+    let (skipped, outcome) = record_and_print(test, &program, &args(&[1])).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        program_steps(&skipped),
+        vec![
+            main(9),
+            bump(4),
+            bump(5),
+            bump(5),
+            bump(6),
+            main(10),
+            main(11),
+            main(11),
+            main(11),
+            main(14),
+        ],
+        "the run with x = 1 skips line 12"
+    );
+    assert_eq!(int_of(last_value(&skipped, "y").unwrap()), 8);
+
+    // Control: the same run with the capture path switched off. The VM still
+    // executes (it takes steps and returns the same exit code) but nothing
+    // observes it, and the trace has no program steps and no program calls.
+    let off = RecordOptions {
+        capture: false,
+        ..args(&[20])
+    };
+    let (dark, outcome) = record_and_print(test, &program, &off).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.vm_steps > 0, "the VM ran: {outcome:?}");
+    assert_eq!(program_steps(&dark), vec![]);
+    assert!(
+        events(&dark)
+            .iter()
+            .all(|e| e["kind"] != "call_entry" || e["function"] == "<toplevel>"),
+        "no program calls without capture"
+    );
+
+    // A file the Tolk compiler rejects has nothing to execute, so there is
+    // no trace of it, whatever its text looks like.
+    let tmp = tempfile::tempdir().unwrap();
+    let err = record_with(
+        &fixture("rejected_by_compiler_test.tolk"),
+        tmp.path(),
+        &RecordOptions::default(),
+    )
+    .expect_err("a program the compiler rejects must not be traced");
+    assert!(
+        format!("{err:#}").contains("undefined symbol `undefined_function`"),
+        "the error names the compiler's reason: {err:#}"
+    );
+    assert!(
+        std::fs::read_dir(tmp.path()).unwrap().next().is_none(),
+        "no output for a rejected program"
+    );
+}
+
+/// The corpus the oracle checks: every fixture with a `main` entry, with the
+/// arguments it is recorded with.
+fn oracle_corpus() -> Vec<(PathBuf, Vec<i64>)> {
+    vec![
+        (fixture("branch_on_argument_test.tolk"), vec![20]),
+        (fixture("branch_on_argument_test.tolk"), vec![1]),
+        (fixture("typed_untyped_cells_test.tolk"), vec![5]),
+        (fixture("flow_test.tolk"), vec![]),
+    ]
+}
+
+#[test]
+fn test_the_oracle_runs_and_can_disagree() {
+    for (program, values) in oracle_corpus() {
+        let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
+        let params = ExecParams::new(
+            compiled.code.clone(),
+            0,
+            values.iter().map(|&v| BigInt::from(v)).collect(),
+        );
+        let mut observed = CollectSteps::default();
+        let run = execute(&params, &mut observed).unwrap();
+        let node = oracle::run_on_node(&params).unwrap();
+
+        let clean = oracle::compare(&observed.steps, &run, &node);
+        assert!(
+            clean.agrees(),
+            "{}: tycho-vm and the node disagree: {clean}",
+            program.display()
+        );
+        eprintln!("{}: {clean}", program.display());
+        assert_eq!(clean.steps_compared, node.steps.len());
+        assert!(
+            node.steps.iter().all(|s| s.gas_after.is_some()),
+            "every node step reports its gas, so gas is compared at every step"
+        );
+        assert!(clean.steps_compared >= 3, "{}: {clean}", program.display());
+
+        // The injected case, run alongside: one step's stack changed.
+        let k = observed.steps.len() / 2;
+        let mut defective = observed.steps.clone();
+        defective[k]
+            .stack
+            .push(tycho_vm::SafeRc::new_dyn_value(BigInt::from(424242)));
+        let report = oracle::compare(&defective, &run, &node);
+        let d = report
+            .first_disagreement
+            .as_ref()
+            .unwrap_or_else(|| panic!("{}: the injected defect went unnoticed", program.display()));
+        assert_eq!(d.step, k, "{}: {report}", program.display());
+        assert_eq!(d.field, "stack", "{}: {report}", program.display());
+        eprintln!("{}: injected: {report}", program.display());
+
+        // A changed code position is caught too.
+        let mut moved = observed.steps.clone();
+        moved[k].pos.bits += 8;
+        let report = oracle::compare(&moved, &run, &node);
+        let d = report
+            .first_disagreement
+            .as_ref()
+            .expect("moved step noticed");
+        assert_eq!((d.step, d.field), (k, "position"), "{report}");
+    }
+}
+
+#[test]
+fn test_a_cell_that_cannot_be_typed_is_shown_untyped() {
+    let test = "test_a_cell_that_cannot_be_typed_is_shown_untyped";
+    let Some((doc, _)) =
+        record_and_print(test, &fixture("typed_untyped_cells_test.tolk"), &args(&[5]))
+    else {
+        return;
+    };
+
+    // A `Cell<Point>`: the compiler says what it holds, so it is shown as
+    // the Point it decodes to.
+    let typed = last_value(&doc, "typed").expect("`typed` is shown");
+    assert_eq!(typed["kind"], "Struct", "typed cell: {typed}");
+    let fields: Vec<i64> = typed["field_values"]
+        .as_array()
+        .expect("field values")
+        .iter()
+        .map(int_of)
+        .collect();
+    assert_eq!(fields, vec![5, 7], "Point {{ x: 5, y: 7 }}: {typed}");
+
+    // A plain `cell`: nothing says what it holds, so it is shown raw — its
+    // bits and references — and not as a guessed type.
+    let untyped = last_value(&doc, "untyped").expect("`untyped` is shown");
+    assert_eq!(untyped["kind"], "Raw", "untyped cell: {untyped}");
+    // storeUint(5, 16): 16 bits, 0x0005, no references.
+    assert_eq!(untyped["r"], "x{0005} refs=0", "untyped cell: {untyped}");
+}

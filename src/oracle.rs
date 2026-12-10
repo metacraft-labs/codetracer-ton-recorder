@@ -1,0 +1,347 @@
+//! The differential oracle: the TON node's own emulator.
+//!
+//! The recorder observes execution on tycho-vm, a Rust implementation of the
+//! TVM, not on the node's binary. Its claim to show what the chain executes
+//! is therefore only as good as a check against the node's own VM, run on
+//! the same input and compared step by step. That check is this module.
+//!
+//! **The oracle** is the TON transaction emulator — the node's C++ VM,
+//! compiled to WebAssembly and shipped in `@ton/sandbox` — run by
+//! `js/node-oracle.mjs` on the same code, data, method, arguments, time,
+//! balance, address and gas limit, with its most verbose VM log
+//! (`full_location_stack_verbose`). Its log is parsed into steps and compared
+//! with the steps tycho-vm took, in order:
+//!
+//! 1. **position** — the code cell hash and bit offset of the instruction
+//!    (the node prints none for an implicit `RET`; there only the step itself
+//!    is compared);
+//! 2. **stack** — the whole stack before the instruction. Integers and nulls
+//!    are compared exactly; cells, slices and builders by the representation
+//!    hash of their contents (the node prints them as BoCs); continuations
+//!    and tuples by type only, because the node's rendering of them includes
+//!    its own `c7` context, which the two VMs build differently and the
+//!    programs under test do not read;
+//! 3. **gas** — the gas remaining after the instruction;
+//!
+//! then the number of steps, the exit code and the gas used. The first
+//! difference is reported with the step, the field and both values.
+
+use std::fmt;
+
+use base64::Engine;
+use eyre::{eyre, Context, Result};
+use tycho_types::boc::Boc;
+use tycho_types::cell::{Cell, CellBuilder};
+use tycho_vm::RcStackValue;
+
+use crate::compile::run_helper;
+use crate::execution::{ExecParams, Execution, VmStep};
+
+/// One step of the node's VM log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStep {
+    /// The stack before the instruction, normalized (see the module docs).
+    pub stack: Vec<String>,
+    /// Code cell hash (upper-case hex) and bit offset; `None` for an
+    /// implicit `RET`.
+    pub pos: Option<(String, u16)>,
+    /// The instruction, as the node spells it.
+    pub instruction: String,
+    /// Gas remaining after the instruction.
+    pub gas_after: Option<i64>,
+}
+
+/// The node's run of one execution.
+#[derive(Debug, Clone)]
+pub struct NodeRun {
+    pub steps: Vec<NodeStep>,
+    pub exit_code: i32,
+    pub gas_used: u64,
+}
+
+/// The first difference between the two runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disagreement {
+    /// The step (0-based); for a run-level field, the number of steps.
+    pub step: usize,
+    /// `position`, `stack`, `gas`, `steps`, `exit_code` or `gas_used`.
+    pub field: &'static str,
+    pub ours: String,
+    pub node: String,
+    /// The node's instruction at that step, when there is one.
+    pub instruction: String,
+}
+
+/// The outcome of one comparison.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// Steps compared before the first difference (all of them when none).
+    pub steps_compared: usize,
+    pub our_steps: usize,
+    pub node_steps: usize,
+    pub first_disagreement: Option<Disagreement>,
+}
+
+impl Report {
+    pub fn agrees(&self) -> bool {
+        self.first_disagreement.is_none()
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.first_disagreement {
+            None => write!(
+                f,
+                "agreement on all {} steps (tycho-vm {}, node {})",
+                self.steps_compared, self.our_steps, self.node_steps
+            ),
+            Some(d) => write!(
+                f,
+                "disagreement at step {} on {} ({}): tycho-vm `{}`, node `{}`",
+                d.step, d.field, d.instruction, d.ours, d.node
+            ),
+        }
+    }
+}
+
+fn boc_hash(hex: &str) -> String {
+    match hex::decode(hex).ok().and_then(|b| Boc::decode(b).ok()) {
+        Some(cell) => cell.repr_hash().to_string().to_uppercase(),
+        None => format!("<undecodable {hex}>"),
+    }
+}
+
+/// Normalize one value of the node's stack rendering.
+fn normalize_node_token(tok: &str) -> String {
+    for (prefix, tag) in [("CS{", "CS"), ("BC{", "BC"), ("C{", "C")] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return format!("{tag}:{}", boc_hash(rest.trim_end_matches('}')));
+        }
+    }
+    if tok.starts_with("Cont{") {
+        return "Cont".into();
+    }
+    if tok == "()" {
+        return "null".into();
+    }
+    if tok.starts_with('(') || tok.starts_with('[') {
+        return "Tuple".into();
+    }
+    tok.to_string()
+}
+
+/// Split a node stack line's contents into values, keeping `{...}`, `(...)`
+/// and `[...]` groups whole.
+fn split_stack(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '{' | '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' | ')' | ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse the node's `full_location_stack_verbose` VM log into steps.
+pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
+    let mut steps: Vec<NodeStep> = Vec::new();
+    for line in log.lines() {
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_prefix("stack: [") {
+            let inner = rest.trim().trim_end_matches(']');
+            steps.push(NodeStep {
+                stack: split_stack(inner)
+                    .iter()
+                    .map(|t| normalize_node_token(t))
+                    .collect(),
+                pos: None,
+                instruction: String::new(),
+                gas_after: None,
+            });
+        } else if let Some(rest) = line.strip_prefix("code cell hash: ") {
+            let mut parts = rest.split_whitespace();
+            let hash = parts.next().unwrap_or("").to_uppercase();
+            let offset = parts
+                .skip_while(|p| *p != "offset:")
+                .nth(1)
+                .and_then(|o| o.parse().ok())
+                .unwrap_or(u16::MAX);
+            if let Some(s) = steps.last_mut() {
+                s.pos = Some((hash, offset));
+            }
+        } else if let Some(rest) = line.strip_prefix("execute ") {
+            if let Some(s) = steps.last_mut() {
+                s.instruction = rest.to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("gas remaining: ") {
+            if let Some(s) = steps.last_mut() {
+                s.gas_after = rest.trim().parse().ok();
+            }
+        }
+    }
+    steps
+}
+
+/// Normalize one of tycho-vm's stack values the way the node's are.
+pub fn normalize_ours(v: &RcStackValue) -> String {
+    if v.is_null() {
+        return "null".into();
+    }
+    if let Some(i) = v.as_int() {
+        return i.to_string();
+    }
+    let hash = |c: Cell| c.repr_hash().to_string().to_uppercase();
+    if let Some(c) = v.as_cell() {
+        return format!("C:{}", hash(c.clone()));
+    }
+    if let Some(s) = v.as_cell_slice() {
+        return match CellBuilder::build_from(s.apply()) {
+            Ok(c) => format!("CS:{}", hash(c)),
+            Err(e) => format!("CS:<{e}>"),
+        };
+    }
+    if let Some(b) = v.as_cell_builder() {
+        return match b.clone().build() {
+            Ok(c) => format!("BC:{}", hash(c)),
+            Err(e) => format!("BC:<{e}>"),
+        };
+    }
+    if v.as_cont().is_some() {
+        return "Cont".into();
+    }
+    if v.as_tuple().is_some() {
+        return "Tuple".into();
+    }
+    format!("{}", v.display_list())
+}
+
+fn b64(cell: &Cell) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Boc::encode(cell))
+}
+
+/// Run `params` on the node's emulator.
+pub fn run_on_node(params: &ExecParams) -> Result<NodeRun> {
+    let request = serde_json::json!({
+        "codeBoc64": b64(&params.code),
+        "dataBoc64": b64(&params.data),
+        "methodId": params.method_id,
+        "args": params.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        "gasLimit": params.gas_limit,
+        "unixTime": params.unix_time,
+        "balance": params.balance.to_string(),
+        "addressHex": hex::encode(params.address),
+    });
+    let out = run_helper("node-oracle.mjs", &[], request.to_string().as_bytes())?;
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out).context("node-oracle.mjs did not print JSON")?;
+    if doc["success"] != true {
+        return Err(eyre!("the node emulator failed: {}", doc["error"]));
+    }
+    Ok(NodeRun {
+        steps: parse_vm_log(doc["vmLog"].as_str().unwrap_or("")),
+        exit_code: doc["exitCode"].as_i64().unwrap_or(i64::MIN) as i32,
+        gas_used: doc["gasUsed"].as_u64().unwrap_or(u64::MAX),
+    })
+}
+
+/// Compare the steps tycho-vm took (and its run's outcome) with the node's.
+pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
+    let mut report = Report {
+        steps_compared: 0,
+        our_steps: ours.len(),
+        node_steps: node.steps.len(),
+        first_disagreement: None,
+    };
+    let gas_limit_left = |i: usize| -> Option<i64> {
+        // Gas remaining after step i: before step i + 1, or at the end.
+        match ours.get(i + 1) {
+            Some(next) => Some(next.gas_remaining),
+            None => ours
+                .first()
+                .map(|first| first.gas_remaining - run.gas_used as i64),
+        }
+    };
+    for (i, (o, n)) in ours.iter().zip(&node.steps).enumerate() {
+        let differ = |field: &'static str, ours: String, node: String| Disagreement {
+            step: i,
+            field,
+            ours,
+            node,
+            instruction: n.instruction.clone(),
+        };
+        if let Some((hash, offset)) = &n.pos {
+            let mine = (o.pos.cell_hash().to_string().to_uppercase(), o.pos.bits);
+            if mine != (hash.clone(), *offset) {
+                report.first_disagreement = Some(differ(
+                    "position",
+                    format!("{}:{}", mine.0, mine.1),
+                    format!("{hash}:{offset}"),
+                ));
+                return report;
+            }
+        }
+        let stack: Vec<String> = o.stack.iter().map(normalize_ours).collect();
+        if stack != n.stack {
+            report.first_disagreement = Some(differ(
+                "stack",
+                format!("[ {} ]", stack.join(" ")),
+                format!("[ {} ]", n.stack.join(" ")),
+            ));
+            return report;
+        }
+        if let Some(g) = n.gas_after {
+            let mine = gas_limit_left(i);
+            if mine != Some(g) {
+                report.first_disagreement = Some(differ("gas", format!("{mine:?}"), g.to_string()));
+                return report;
+            }
+        }
+        report.steps_compared = i + 1;
+    }
+    let end = |field: &'static str, ours: String, node: String| Disagreement {
+        step: report.steps_compared,
+        field,
+        ours,
+        node,
+        instruction: String::new(),
+    };
+    if ours.len() != node.steps.len() {
+        report.first_disagreement = Some(end(
+            "steps",
+            ours.len().to_string(),
+            node.steps.len().to_string(),
+        ));
+    } else if run.exit_code != node.exit_code {
+        report.first_disagreement = Some(end(
+            "exit_code",
+            run.exit_code.to_string(),
+            node.exit_code.to_string(),
+        ));
+    } else if run.gas_used != node.gas_used {
+        report.first_disagreement = Some(end(
+            "gas_used",
+            run.gas_used.to_string(),
+            node.gas_used.to_string(),
+        ));
+    }
+    report
+}

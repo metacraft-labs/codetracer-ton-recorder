@@ -17,7 +17,14 @@ clap = { version = "4", features = ["derive"] }
 eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tycho-vm = "0.3"
+# `dump` adds the VM's own disassembler, used to name each observed step's
+# instruction; it changes nothing about execution.
+tycho-vm = { version = "0.3", features = ["dump"] }
+tycho-types = { version = "0.3.3", default-features = false, features = ["bigint", "models"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+base64 = "0.22"
+hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
