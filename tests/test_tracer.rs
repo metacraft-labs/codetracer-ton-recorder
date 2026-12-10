@@ -213,6 +213,36 @@ const PINS: &[Pin] = &[
         never_step: &["10", "17", "29"],
         io: &["TraceLogEvent: TVM exception 7 caught (step 20)", "Error: TVM exception 13: the run ended with exit code 13"],
     },
+    // divide(100, 0) raises integer overflow (4) at line 10, which the catch
+    // turns into 1004 at line 18; storeUint(1004, 3) then raises a range
+    // check (5) at line 20 that nothing catches, so line 21 never runs.
+    Pin {
+        file: "implicit_exceptions_test.tolk",
+        flags: "--arg 0 --arg 3",
+        exit_code: 5,
+        source_steps: 20,
+        calls: &[
+            "main(divisor=0, width=3) -> <no value>",
+            "divide(a=100, b=0) -> <no value>",
+        ],
+        must_step: &["13", "14", "15", "16", "9", "10", "18", "20"],
+        never_step: &["21"],
+        io: &["TraceLogEvent: TVM exception 4 caught (step 18)", "Error: TVM exception 5: the run ended with exit code 5"],
+    },
+    // 100 / 2 = 50 fits 16 bits: the result is 50 + 16.
+    Pin {
+        file: "implicit_exceptions_test.tolk",
+        flags: "--arg 2 --arg 16",
+        exit_code: 0,
+        source_steps: 22,
+        calls: &[
+            "main(divisor=2, width=16) -> 66",
+            "divide(a=100, b=2) -> 50",
+        ],
+        must_step: &["13", "14", "15", "16", "9", "10", "20", "21"],
+        never_step: &["18"],
+        io: &[],
+    },
     Pin {
         file: "flow_test.tolk",
         flags: "--arg 10 --arg 32",
@@ -758,6 +788,7 @@ fixture_tests! {
     test_control_flow_test_via_ct_print_full => "control_flow_test.tolk",
     test_error_paths_test_via_ct_print_full => "error_paths_test.tolk",
     test_flow_test_via_ct_print_full => "flow_test.tolk",
+    test_implicit_exceptions_test_via_ct_print_full => "implicit_exceptions_test.tolk",
     test_function_attributes_test_via_ct_print_full => "function_attributes_test.tolk",
     test_generics_test_via_ct_print_full => "generics_test.tolk",
     test_imports_test_via_ct_print_full => "imports_test.tolk",

@@ -392,17 +392,19 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
         let mut raised = None;
         res = match vm.step() {
             Ok(r) => {
-                if is_throw && (r != 0 || c2_ptr(&vm) != c2_before) {
-                    // An explicit THROW* that fired: the VM put [arg, code] on
-                    // the stack and jumped to the handler.
-                    let code = vm
+                if is_throw && r != 0 {
+                    // An explicit THROW* that nothing caught: the run ends
+                    // with its code.
+                    raised = Some(!r);
+                } else if is_throw && c2_ptr(&vm) != c2_before {
+                    // An explicit THROW* that a handler caught: the VM put
+                    // [arg, code] on the stack and jumped to the handler.
+                    raised = vm
                         .stack
                         .items
                         .last()
                         .and_then(|v| v.as_int())
-                        .and_then(|i| i32::try_from(i).ok())
-                        .unwrap_or(!r);
-                    raised = Some(code);
+                        .and_then(|i| i32::try_from(i).ok());
                 }
                 r
             }
@@ -434,9 +436,12 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
     }
 
     if res | 1 == -1 && !vm.try_commit() {
-        return Err(eyre!(
-            "the run ended normally but its c4/c5 could not be committed"
-        ));
+        // As tycho-vm's own run loop does: a run whose c4/c5 cannot be
+        // committed ends with a cell overflow and a stack of one zero.
+        vm.stack = tycho_vm::SafeRc::new(tycho_vm::Stack {
+            items: vec![tycho_vm::Stack::make_zero()],
+        });
+        res = tycho_vm::VmException::CellOverflow.as_exit_code();
     }
 
     Ok(Execution {

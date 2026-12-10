@@ -258,6 +258,7 @@ fn oracle_corpus() -> Vec<(PathBuf, RecordOptions, String)> {
 #[test]
 fn test_the_oracle_runs_and_can_disagree() {
     let mut tuple_arms = 0;
+    let mut exception_arms = 0;
     for (program, options, label) in oracle_corpus() {
         let compiled = codetracer_ton_recorder::compile::compile(&program).unwrap();
         let params = exec_params(&compiled, &options).unwrap();
@@ -273,8 +274,10 @@ fn test_the_oracle_runs_and_can_disagree() {
         eprintln!("{label}: {clean}");
         assert_eq!(clean.steps_compared, node.steps.len());
         assert!(
-            node.steps.iter().all(|s| s.gas_after.is_some()),
-            "every node step reports its gas, so gas is compared at every step"
+            node.steps
+                .iter()
+                .all(|s| s.gas_after.is_some() != s.raised.is_some()),
+            "every node step reports either its gas or the exception it raised"
         );
         assert!(clean.steps_compared >= 3, "{label}: {clean}");
 
@@ -368,8 +371,31 @@ fn test_the_oracle_runs_and_can_disagree() {
             assert_eq!((d.step, d.field), (i, "stack"), "{label}: {report}");
             tuple_arms += 1;
         }
+
+        // Each exception the VM raised by itself, recorded with another code.
+        for j in (0..run.exceptions.len())
+            .filter(|&j| node.steps[run.exceptions[j].step].raised.is_some())
+        {
+            let mut misread = run.clone();
+            misread.exceptions[j].code += 1;
+            let report = oracle::compare(&observed.steps, &misread, &node);
+            let d = report
+                .first_disagreement
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: a changed exception code went unnoticed"));
+            assert_eq!(
+                (d.step, d.field),
+                (run.exceptions[j].step, "exception"),
+                "{label}: {report}"
+            );
+            exception_arms += 1;
+        }
     }
-    eprintln!("tuple arms: {tuple_arms}");
+    eprintln!("tuple arms: {tuple_arms}, exception arms: {exception_arms}");
+    assert!(
+        exception_arms >= 2,
+        "the corpus has runs in which the VM raises an exception itself"
+    );
     assert!(
         tuple_arms >= 1,
         "the corpus puts a tuple of ints on the stack"
@@ -403,4 +429,27 @@ fn test_a_cell_that_cannot_be_typed_is_shown_untyped() {
     assert_eq!(untyped["kind"], "Raw", "untyped cell: {untyped}");
     // storeUint(5, 16): 16 bits, 0x0005, no references.
     assert_eq!(untyped["r"], "x{0005} refs=0", "untyped cell: {untyped}");
+}
+
+/// Each exception the run raised is recorded with its own code: a caught
+/// one with the code the handler receives, an uncaught one with the code
+/// the run ends with, whether a `throw` raised it or the VM itself did.
+#[test]
+fn test_raised_exceptions_carry_their_codes() {
+    for (file, values, caught, uncaught) in [
+        ("error_paths_test.tolk", [7, 7], 7, 13),
+        ("implicit_exceptions_test.tolk", [0, 3], 4, 5),
+    ] {
+        let compiled = codetracer_ton_recorder::compile::compile(&fixture(file)).unwrap();
+        let params = exec_params(&compiled, &args(&values)).unwrap();
+        let run = execute(&params, &mut CollectSteps::default()).unwrap();
+        assert_eq!(run.exit_code, uncaught, "{file}");
+        let codes: Vec<i32> = run.exceptions.iter().map(|e| e.code).collect();
+        assert_eq!(
+            codes,
+            vec![caught, uncaught],
+            "{file}: {:?}",
+            run.exceptions
+        );
+    }
 }

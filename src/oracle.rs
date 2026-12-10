@@ -26,7 +26,12 @@
 //!    rendering can reach; on such a step only the values the line still
 //!    holds, from the bottom of the stack, are compared, and the report
 //!    counts these steps;
-//! 3. **gas** — the gas remaining after the instruction;
+//! 3. **exception** — the code of an exception the instruction raised
+//!    itself (the node does not report one an explicit `THROW*` raises; its
+//!    effect is in the next step's position and stack);
+//! 4. **gas** — the gas remaining after the instruction (the node logs none
+//!    after an instruction that raised an exception; the gas it cost is in
+//!    the next step's figure, or the run's gas used);
 //!
 //! then the number of steps, the exit code and the gas used. The first
 //! difference is reported with the step, the field and both values.
@@ -52,8 +57,12 @@ pub struct NodeStep {
     pub pos: Option<(String, u16)>,
     /// The instruction, as the node spells it.
     pub instruction: String,
-    /// Gas remaining after the instruction.
+    /// Gas remaining after the instruction. The node logs none for an
+    /// instruction that raised an exception itself.
     pub gas_after: Option<i64>,
+    /// The code of the exception the instruction raised itself (not by an
+    /// explicit `THROW*`, which the node does not report).
+    pub raised: Option<i32>,
     /// The node cut its log line short (it truncates lines at 128 KiB, which
     /// a continuation's rendering can fill): `stack` holds only the values
     /// before the cut, bottom first.
@@ -206,6 +215,7 @@ pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
                 pos: None,
                 instruction: String::new(),
                 gas_after: None,
+                raised: None,
                 stack_truncated: truncated,
             });
         } else if let Some(rest) = line.strip_prefix("code cell hash: ") {
@@ -222,6 +232,10 @@ pub fn parse_vm_log(log: &str) -> Vec<NodeStep> {
         } else if let Some(rest) = line.strip_prefix("execute ") {
             if let Some(s) = steps.last_mut() {
                 s.instruction = rest.to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("handling exception code ") {
+            if let Some(s) = steps.last_mut() {
+                s.raised = rest.split(':').next().and_then(|c| c.trim().parse().ok());
             }
         } else if let Some(rest) = line.strip_prefix("gas remaining: ") {
             if let Some(s) = steps.last_mut() {
@@ -388,6 +402,20 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
                 "stack",
                 format!("[ {} ]", stack.join(" ")),
                 format!("[ {} ]", n.stack.join(" ")),
+            ));
+            return report;
+        }
+        // An exception the instruction raised itself, not by a THROW*.
+        let mine = run
+            .exceptions
+            .iter()
+            .find(|e| e.step == i && !o.instruction.starts_with("THROW"))
+            .map(|e| e.code);
+        if mine != n.raised {
+            report.first_disagreement = Some(differ(
+                "exception",
+                format!("{mine:?}"),
+                format!("{:?}", n.raised),
             ));
             return report;
         }
