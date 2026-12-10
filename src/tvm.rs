@@ -8,7 +8,12 @@
 use std::collections::HashMap;
 
 use eyre::{eyre, Result};
-use tycho_vm::{GasParams, NoLibraries, RcStackValue, VmState};
+use tycho_vm::__export::tycho_types::models::{CurrencyCollection, IntAddr, StdAddr};
+use tycho_vm::__export::tycho_types::prelude::{CellBuilder, HashBytes};
+use tycho_vm::{
+    GasParams, NoLibraries, OwnedCellSlice, RcStackValue, SmcInfoBase, SmcInfoTonV11,
+    UnpackedInMsgSmcInfo, VmState,
+};
 
 // ---------------------------------------------------------------------------
 // TVM bytecode builder
@@ -143,6 +148,143 @@ fn extract_int_from_stack_value(value: &RcStackValue) -> Result<i64> {
         .trim()
         .parse::<i64>()
         .map_err(|e| eyre!("failed to parse TVM stack value '{}' as i64: {e}", display))
+}
+
+// ---------------------------------------------------------------------------
+// Contract context (continuation register c7)
+// ---------------------------------------------------------------------------
+
+/// A standard internal address: a workchain and an account id.  The
+/// account id is a 256-bit hash; the recorder keeps the low 63 bits,
+/// which is all its addresses use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdAddress {
+    pub workchain: i8,
+    pub hash: i64,
+}
+
+impl StdAddress {
+    fn to_int_addr(self) -> IntAddr {
+        let mut account = [0u8; 32];
+        account[24..].copy_from_slice(&self.hash.to_be_bytes());
+        IntAddr::Std(StdAddr::new(self.workchain, HashBytes(account)))
+    }
+}
+
+/// The contract context a program runs in: what TVM's continuation
+/// register c7 holds for the transaction time, the contract's balance
+/// and address, and the sender of the incoming message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractContext {
+    /// Unix time of the transaction (`NOW`).
+    pub now: u32,
+    /// The contract's balance in nanotons (`BALANCE`).
+    pub balance: u64,
+    /// The contract's own address (`MYADDR`).
+    pub address: StdAddress,
+    /// The incoming message's source address (`INMSG_SRC`).
+    pub sender: StdAddress,
+}
+
+impl Default for ContractContext {
+    /// The recorder's fixed context, deterministic so traces can be
+    /// pinned: time 1_700_000_000, a balance of 2 TON, address
+    /// `0:…BEEF`, and a message from `0:…CAFE`.
+    fn default() -> Self {
+        Self {
+            now: 1_700_000_000,
+            balance: 2_000_000_000,
+            address: StdAddress {
+                workchain: 0,
+                hash: 0xBEEF,
+            },
+            sender: StdAddress {
+                workchain: 0,
+                hash: 0xCAFE,
+            },
+        }
+    }
+}
+
+/// A context value a program reads from c7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextParam {
+    /// `NOW`: the transaction time.
+    Now,
+    /// `BALANCE FIRST`: the contract's balance in nanotons.
+    Balance,
+    /// `MYADDR REWRITESTDADDR`: the contract's workchain and account id.
+    MyAddress,
+    /// `INMSG_SRC REWRITESTDADDR`: the sender's workchain and account id.
+    Sender,
+}
+
+impl ContextParam {
+    /// The instructions that leave the value on the stack.
+    fn code(self) -> &'static [u8] {
+        match self {
+            ContextParam::Now => &[0xf8, 0x23],
+            ContextParam::Balance => &[0xf8, 0x27, 0x6f, 0x10],
+            ContextParam::MyAddress => &[0xf8, 0x28, 0xfa, 0x44],
+            ContextParam::Sender => &[0xf8, 0x92, 0xfa, 0x44],
+        }
+    }
+}
+
+impl ContractContext {
+    /// This context as TVM's c7 contents (the TON v11 layout, which
+    /// carries the incoming message's parameters).
+    fn smc_info(&self) -> Result<SmcInfoTonV11> {
+        let sender = CellBuilder::build_from(self.sender.to_int_addr())
+            .map_err(|e| eyre!("failed to encode the sender address: {e}"))?;
+        let in_msg = UnpackedInMsgSmcInfo {
+            src_addr: OwnedCellSlice::new_allow_exotic(sender),
+            ..Default::default()
+        };
+        Ok(SmcInfoBase::new()
+            .with_now(self.now)
+            .with_account_balance(CurrencyCollection::new(u128::from(self.balance)))
+            .with_account_addr(self.address.to_int_addr())
+            .require_ton_v4()
+            .require_ton_v6()
+            .require_ton_v11()
+            .with_unpacked_in_msg(Some(in_msg.into_tuple())))
+    }
+
+    /// Run `param`'s instructions on TVM with this context in c7 and
+    /// return the integers they leave on the stack, bottom first: the
+    /// value itself for `Now` / `Balance`, the workchain and the
+    /// account id for an address.
+    pub fn read(&self, param: ContextParam) -> Result<Vec<i64>> {
+        let code = TvmProgram {
+            bytes: param.code().to_vec(),
+        }
+        .build_cell()?;
+        let mut output = String::new();
+        let mut vm = VmState::builder()
+            .with_code(code)
+            .with_smc_info(self.smc_info()?)
+            .with_debug(&mut output)
+            .with_gas(GasParams {
+                max: 1_000_000,
+                limit: 1_000_000,
+                credit: 0,
+                ..GasParams::getter()
+            })
+            .with_libraries(&NoLibraries)
+            .build();
+        let exit_code = !vm.run();
+        if exit_code != 0 {
+            return Err(eyre!(
+                "TVM failed reading {param:?} from c7 with exit code {exit_code}, debug: {output}"
+            ));
+        }
+        vm.stack
+            .items
+            .iter()
+            .map(extract_int_from_stack_value)
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +808,49 @@ fn find_top_level_single_comparison(expr: &str, op: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each context value is read back by TVM from c7: whatever the
+    /// context holds is what `NOW`, `BALANCE`, `MYADDR` and `INMSG_SRC`
+    /// return, including a masterchain address.
+    #[test]
+    fn test_context_read_from_c7() {
+        let ctx = ContractContext {
+            now: 1_234_567,
+            balance: 5_000_000_001,
+            address: StdAddress {
+                workchain: -1,
+                hash: 0x1234_5678_9abc,
+            },
+            sender: StdAddress {
+                workchain: 0,
+                hash: 42,
+            },
+        };
+        assert_eq!(ctx.read(ContextParam::Now).unwrap(), vec![1_234_567]);
+        assert_eq!(
+            ctx.read(ContextParam::Balance).unwrap(),
+            vec![5_000_000_001]
+        );
+        assert_eq!(
+            ctx.read(ContextParam::MyAddress).unwrap(),
+            vec![-1, 0x1234_5678_9abc]
+        );
+        assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![0, 42]);
+    }
+
+    /// The recorder's default context reads back as the documented
+    /// values.
+    #[test]
+    fn test_default_context_values() {
+        let ctx = ContractContext::default();
+        assert_eq!(ctx.read(ContextParam::Now).unwrap(), vec![1_700_000_000]);
+        assert_eq!(
+            ctx.read(ContextParam::Balance).unwrap(),
+            vec![2_000_000_000]
+        );
+        assert_eq!(ctx.read(ContextParam::MyAddress).unwrap(), vec![0, 0xBEEF]);
+        assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![0, 0xCAFE]);
+    }
 
     #[test]
     fn test_tvm_push_int() {

@@ -190,6 +190,20 @@ fn ct_print_or_skip(test_name: &str) -> Option<PathBuf> {
 /// `ct-print` is unavailable (the caller has already emitted a
 /// `SKIP:` line via `ct_print_or_skip`).
 fn record_and_dump_full(test_name: &str, program: &str) -> Option<(serde_json::Value, PathBuf)> {
+    record_with_and_dump_full(
+        test_name,
+        program,
+        codetracer_ton_recorder::recorder::record,
+    )
+}
+
+/// [`record_and_dump_full`], recording through `record` instead of the
+/// default `recorder::record` entry point.
+fn record_with_and_dump_full(
+    test_name: &str,
+    program: &str,
+    record: impl FnOnce(&Path, &Path) -> eyre::Result<()>,
+) -> Option<(serde_json::Value, PathBuf)> {
     let ct_print = ct_print_or_skip(test_name)?;
 
     let tmp_dir = tempfile::tempdir().expect("tempdir");
@@ -197,8 +211,7 @@ fn record_and_dump_full(test_name: &str, program: &str) -> Option<(serde_json::V
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let source_path = test_programs_dir().join(program);
-    codetracer_ton_recorder::recorder::record(&source_path, &out_dir)
-        .expect("recorder::record should succeed");
+    record(&source_path, &out_dir).expect("recording should succeed");
 
     let ct_files = ct_files_in(&out_dir);
     assert!(
@@ -4253,9 +4266,10 @@ fn test_address_coins_test_via_ct_print_full() {
 ///     workchain=0, hash=0xCAFE = 51966),
 ///   * `myAddress()` -> `Struct{wc, hash}` (`address` shape;
 ///     workchain=0, hash=0xBEEF = 48879).
-/// Crucially each value comes from the recorder's TVM-context model
-/// (deterministic but non-zero); a primitive that returned a
-/// zero-default placeholder would be a real recorder regression.
+/// Each value is what TVM reads from the recorder's default contract
+/// context in c7 (deterministic but non-zero); a primitive that
+/// returned a zero-default placeholder would be a real recorder
+/// regression.
 #[test]
 fn test_tvm_primitives_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -6005,6 +6019,97 @@ fn test_persistent_storage_test_struct_payload() {
         format!("get_data: {}", payload(&loaded)),
         "{event}"
     );
+}
+
+/// `now()`, `myBalance()`, `msgSender()` and `myAddress()` surface with
+/// their domain types (`int`, `coin`, `address`) and the values TVM
+/// reads from the contract context in its c7 register.  Recording the
+/// same program under a second context, every one of whose values
+/// differs, changes every value in the trace to that context's: none
+/// is a placeholder of the recorder's own.
+#[test]
+fn test_tvm_primitives_test_context_values() {
+    use codetracer_ton_recorder::recorder::record_with_context;
+    use codetracer_ton_recorder::tvm::{ContractContext, StdAddress};
+
+    const NAME: &str = "test_tvm_primitives_test_context_values";
+    const PROGRAM: &str = "tvm_primitives_test.tolk";
+
+    // The values the fixture's four locals are bound to, with type
+    // names, and what `read_context` returns (`now() + myBalance()`).
+    let observed = |doc: &serde_json::Value| -> (Vec<(String, serde_json::Value)>, i64) {
+        let locals = ["ts", "bal", "sender", "here"]
+            .iter()
+            .map(|name| {
+                let value = events_of_kind(doc, "step")
+                    .into_iter()
+                    .find_map(|s| step_var(s, name))
+                    .unwrap_or_else(|| panic!("`{name}` is never bound"));
+                (name.to_string(), named_types(doc, value))
+            })
+            .collect();
+        let calls = call_entries_of(doc, "read_context");
+        assert_eq!(calls.len(), 1, "one read_context call");
+        let summary = call_exit_of(doc, calls[0])["return_value"]["i"]
+            .as_i64()
+            .expect("read_context returns an Int");
+        (locals, summary)
+    };
+    let expected = |ctx: &ContractContext| -> (Vec<(String, serde_json::Value)>, i64) {
+        let address = |a: StdAddress| {
+            serde_json::json!({
+                "kind": "Struct",
+                "field_values": [
+                    {"kind": "Int", "i": a.workchain, "type": "int"},
+                    {"kind": "Int", "i": a.hash, "type": "int"},
+                ],
+                "type": "TolkAddress",
+            })
+        };
+        let locals = vec![
+            (
+                "ts".to_string(),
+                serde_json::json!({"kind": "Int", "i": ctx.now, "type": "int"}),
+            ),
+            (
+                "bal".to_string(),
+                serde_json::json!({"kind": "Int", "i": ctx.balance, "type": "coin"}),
+            ),
+            ("sender".to_string(), address(ctx.sender)),
+            ("here".to_string(), address(ctx.address)),
+        ];
+        let summary = i64::from(ctx.now) + i64::try_from(ctx.balance).expect("balance");
+        (locals, summary)
+    };
+
+    let default = ContractContext::default();
+    let Some((doc, _)) = record_and_dump_full(NAME, PROGRAM) else {
+        return;
+    };
+    assert_eq!(observed(&doc), expected(&default), "default context");
+
+    let other = ContractContext {
+        now: 1_234_567,
+        balance: 5_000_000_001,
+        address: StdAddress {
+            workchain: -1,
+            hash: 0x1234_5678,
+        },
+        sender: StdAddress {
+            workchain: 0,
+            hash: 42,
+        },
+    };
+    assert_ne!(other.now, default.now);
+    assert_ne!(other.balance, default.balance);
+    assert_ne!(other.address, default.address);
+    assert_ne!(other.sender, default.sender);
+    let Some((doc, _)) = record_with_and_dump_full(NAME, PROGRAM, |src, out| {
+        record_with_context(src, out, other)
+    }) else {
+        return;
+    };
+    assert_eq!(observed(&doc), expected(&other), "second context");
 }
 
 // ===========================================================================

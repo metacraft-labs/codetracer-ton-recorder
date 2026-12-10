@@ -1,28 +1,28 @@
 // Exercises Tolk's TVM context primitives backed by continuation
-// register c7 (the contract-context cell): `now()` (block timestamp,
+// register c7 (the contract context): `now()` (transaction time,
 // `int`), `myBalance()` (contract balance, `coin`), `msgSender()`
-// (incoming message origin address, `address`), `myAddress()`
+// (incoming message's source address, `address`), `myAddress()`
 // (this contract's address, `address`).
 //
-// Pre-this-fixture the recorder treated these as unknown calls and
-// silently dropped the binding (the int-only TVM expression compiler
-// has no symbol for them and the function-call dispatcher couldn't
-// resolve them either).  Spec-compliant recording surfaces each
-// primitive with the matching domain type AND a representative
-// recorder-side TVM-context value (NOT a zero-default placeholder),
-// so a downstream consumer sees the same shape it would see if the
-// program were re-replayed against a live TVM with a populated
-// continuation register c7.
+// The recorder installs its contract context in c7 and runs each
+// primitive's TVM instruction against it — `NOW`, `BALANCE`,
+// `INMSG_SRC` and `MYADDR`, the addresses split into workchain and
+// account id by `REWRITESTDADDR` — so every local holds the value
+// TVM read, with the primitive's domain type.  Recording the program
+// under a different context changes every value accordingly; none is
+// a placeholder of the recorder's own.
 //
 // Fixture shape: a single handler `read_context()` reads each
 // primitive into a local and returns a deterministic int summary so
 // the trace pins both the binding shape AND the call-exit value.
 //
-// The recorder's deterministic c7 model is:
+// The recorder's default context is:
 //   * now()       → 1_700_000_000
 //   * myBalance() → 2_000_000_000  (2 TON in nanoton)
 //   * msgSender() → workchain=0, hash=0xCAFE (51966)
 //   * myAddress() → workchain=0, hash=0xBEEF (48879)
+//
+// (see `ContractContext::default` in `src/tvm.rs`).
 
 fun read_context(): int {
     var ts: int = now();

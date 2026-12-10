@@ -15,6 +15,7 @@ use eyre::{eyre, Context, Result};
 
 use crate::source_map::SourceMap;
 use crate::stack_tracker::{self, StackTracker};
+use crate::tvm::ContextParam;
 
 // The recorder is CTFS-only per `Recorder-CLI-Conventions.md` §4 (see
 // `codetracer-specs`).  We pin every `create_trace_writer` call site to
@@ -454,6 +455,10 @@ pub struct TolkTracer {
     /// with `T -> coin`, so its typed locals (`var winner: T = a;`)
     /// resolve `T` to the instantiated type.
     type_substs: Vec<HashMap<String, String>>,
+    /// The contract context installed in TVM's c7 register; `now()`,
+    /// `myBalance()`, `myAddress()` and `msgSender()` run the matching
+    /// TVM instructions against it.
+    context: crate::tvm::ContractContext,
 }
 
 impl TolkTracer {
@@ -464,7 +469,14 @@ impl TolkTracer {
     /// 3. Emits Step events at source lines and Value events with variable values.
     /// 4. Writes a CTFS multi-stream `.ct` bundle plus `trace_metadata.json`
     ///    and `trace_paths.json` to `out_dir`.
-    pub fn trace_program(source_path: &Path, source_code: &str, out_dir: &Path) -> Result<()> {
+    ///
+    /// `context` is the contract context installed in TVM's c7 register.
+    pub fn trace_program(
+        source_path: &Path,
+        source_code: &str,
+        out_dir: &Path,
+        context: crate::tvm::ContractContext,
+    ) -> Result<()> {
         // -- 1. Parse the Tolk source.  Cross-file fixtures use
         // `import "<path>";` to pull in helper modules; those are
         // loaded recursively (each imported file is parsed once,
@@ -508,6 +520,7 @@ impl TolkTracer {
             source_text: Some(source_code.to_string()),
             pending_arm_bindings: Vec::new(),
             type_substs: Vec::new(),
+            context,
         };
 
         // -- 3. Initialise output files --
@@ -1750,37 +1763,34 @@ impl TolkTracer {
         // `"TonGetData"` / `"TonSetData"`.
         if let Some((name, args)) = parse_call_with_args(expr) {
             // TVM context primitives backed by continuation register
-            // c7.  The TVM whitepaper §5 defines these as
-            // contract-context lookups; pre-this-fixture the
-            // recorder treated them as unknown calls and silently
-            // dropped the binding, so a fixture that exercised
-            // `now()` / `myBalance()` / `msgSender()` / `myAddress()`
-            // produced a degraded trace.  Spec-compliant recording
-            // surfaces each primitive with the matching domain type
-            // (`int` for `now()`, `coin` for `myBalance()`,
-            // `address` for `msgSender()` / `myAddress()`) and
-            // deterministic recorder-side context values so tests
-            // pin both the type tag AND a representative payload.
-            // See `tvm_primitives_test.tolk` for the canonical
-            // fixture.
-            if args.is_empty() {
-                match name {
-                    "now" => return Ok(Some(Value::Int(1_700_000_000))),
-                    "myBalance" => return Ok(Some(Value::Coin(2_000_000_000))),
-                    "msgSender" => {
-                        return Ok(Some(Value::Address {
-                            workchain: 0,
-                            hash: 0xCAFE,
-                        }));
+            // c7: each runs its TVM instruction (`NOW`, `BALANCE`,
+            // `MYADDR`, `INMSG_SRC`) against the recorder's contract
+            // context and surfaces with its domain type (`int` for
+            // `now()`, `coin` for `myBalance()`, `address` for
+            // `myAddress()` / `msgSender()`).  See
+            // `tvm_primitives_test.tolk` for the canonical fixture.
+            let param = match name {
+                "now" => Some(ContextParam::Now),
+                "myBalance" => Some(ContextParam::Balance),
+                "myAddress" => Some(ContextParam::MyAddress),
+                "msgSender" => Some(ContextParam::Sender),
+                _ => None,
+            };
+            if let (Some(param), true) = (param, args.is_empty()) {
+                let ints = self.context.read(param)?;
+                return Ok(Some(match (param, ints.as_slice()) {
+                    (ContextParam::Now, [time]) => Value::Int(*time),
+                    (ContextParam::Balance, [balance]) => Value::Coin(*balance),
+                    (ContextParam::MyAddress | ContextParam::Sender, [workchain, hash]) => {
+                        Value::Address {
+                            workchain: *workchain,
+                            hash: *hash,
+                        }
                     }
-                    "myAddress" => {
-                        return Ok(Some(Value::Address {
-                            workchain: 0,
-                            hash: 0xBEEF,
-                        }));
+                    _ => {
+                        return Err(eyre!("{name}(): unexpected TVM stack {ints:?}"));
                     }
-                    _ => {}
-                }
+                }));
             }
 
             if name == "beginCell" && args.is_empty() {
