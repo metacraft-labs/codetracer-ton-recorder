@@ -5612,6 +5612,67 @@ fn test_variant_constructors_test_value_kinds_present() {
     );
 }
 
+/// `@method_id(99)`, `@inline`, `@inline_ref` and `@pure` helpers each
+/// surface as a named `Function` entry and run in a frame of their own:
+/// one call under `compute`, stepping its own body lines, returning its
+/// own value.  An attribute line is not a statement and is never
+/// stepped.
+///
+/// The method ID itself (99) is not asserted: the trace format has no
+/// field that carries a function's method ID.
+#[test]
+fn test_function_attributes_test_method_id_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_function_attributes_test_method_id_recorded",
+        "function_attributes_test.tolk",
+    ) else {
+        return;
+    };
+
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let compute = call_entries_of(&doc, "compute");
+    assert_eq!(compute.len(), 1, "compute calls");
+
+    // (helper, attribute line, body lines stepped, return value)
+    let helpers = [
+        ("owner_id", 24, vec![26], 42),
+        ("add", 29, vec![31], 5),
+        ("store_zero", 34, vec![36], 0),
+        ("is_positive", 39, vec![41, 42], 1),
+    ];
+    let stepped: Vec<i64> = step_lines(&events_of_kind(&doc, "step"));
+    for (helper, attribute_line, lines, result) in helpers {
+        assert!(
+            functions.contains(&helper),
+            "{helper} is a named Function: {functions:?}"
+        );
+        let calls = call_entries_of(&doc, helper);
+        assert_eq!(calls.len(), 1, "{helper}: one frame");
+        let call = calls[0];
+        assert_eq!(
+            call["parent_call_key"], compute[0]["call_key"],
+            "{helper}: parent"
+        );
+        assert_eq!(call["depth"], 2, "{helper}: depth");
+        assert_eq!(
+            step_lines(&frame_steps(&doc, call)),
+            lines,
+            "{helper}: body steps"
+        );
+        let exit = call_exit_of(&doc, call);
+        assert_eq!(exit["return_value"]["i"], result, "{helper}: {exit}");
+        assert!(
+            !stepped.contains(&attribute_line),
+            "{helper}: its attribute line {attribute_line} is stepped"
+        );
+    }
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================
