@@ -6,7 +6,8 @@
 //! "positions count from the top" rule on stacks deeper than two, the
 //! out-of-range no-op for `SWAP`/`DUP`, shadowing in `lookup`, and the way
 //! `track_expr` splits an expression (left-associative, parenthesis-aware,
-//! `+`/`-` binding looser than `*`/`/`/`%`).
+//! `+`/`-` binding looser than `*`/`/`/`%`, a sign after an operator kept
+//! with its operand).
 
 use std::collections::HashMap;
 
@@ -215,6 +216,16 @@ fn track_expr_splits_a_chain_at_its_last_operator() {
 }
 
 #[test]
+fn track_expr_left_associates_mixed_plus_and_minus() {
+    // `+` and `-` bind equally tightly, so a mixed chain splits at its last
+    // operator whichever it is: `a + b - c` is `(a + b) - c`, not
+    // `a + (b - c)`.
+    let vars = known(&[("a", 9), ("b", 3), ("c", 1)]);
+    let name = derived_name("a + b - c", &vars, 11).expect("named result");
+    assert!(name.ends_with(" - c"), "got {name:?}");
+}
+
+#[test]
 fn track_expr_does_not_split_inside_parentheses() {
     let vars = known(&[("a", 2), ("b", 5), ("c", 3)]);
     let name = derived_name("a + (b - c)", &vars, 4).expect("named result");
@@ -229,4 +240,17 @@ fn track_expr_does_not_split_around_an_operator_missing_an_operand() {
     let vars = known(&[("a", 2)]);
     assert_eq!(derived_name("a +", &vars, 2), None);
     assert_eq!(derived_name("a *", &vars, 2), None);
+}
+
+#[test]
+fn track_expr_reads_a_sign_after_an_operator_as_part_of_the_operand() {
+    // A `-` or `+` straight after another operator has no left operand: it
+    // is the sign of what follows, so `x * -1` is `x * (-1)` and `a - -1`
+    // is `a - (-1)`, not a subtraction of `1` from `x *` or `a -`.
+    let vars = known(&[("x", 7), ("a", 5)]);
+    assert_eq!(derived_name("x * -1", &vars, -7).as_deref(), Some("x * -1"));
+    assert_eq!(derived_name("a - -1", &vars, 6).as_deref(), Some("a - -1"));
+
+    let name = derived_name("x * +1", &vars, 7).expect("named result");
+    assert!(name.starts_with("x * "), "got {name:?}");
 }
