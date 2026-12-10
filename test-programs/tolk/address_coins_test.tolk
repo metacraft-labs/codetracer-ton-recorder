@@ -5,7 +5,7 @@
 // is taken apart again. The hash and the amount come from the arguments.
 // Recorded with: --arg 51966 --arg 1500
 
-@noinline
+@noinline // so the returned cell is shown: inlined, the compiler places no slot for it
 fun ownerBits(hash: int): cell {
     return beginCell().storeUint(0b100, 3).storeInt(0, 8).storeUint(hash, 256).endCell();
 }
@@ -16,7 +16,7 @@ fun withFee(amount: coins, feePercent: int): coins {
     return total;
 }
 
-@noinline
+@noinline // so the returned cell is shown: inlined, the compiler places no slot for it
 fun pack(owner: address, amount: coins): cell {
     return beginCell().storeAddress(owner).storeCoins(amount).endCell();
 }

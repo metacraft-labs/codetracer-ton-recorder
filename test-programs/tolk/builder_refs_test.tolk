@@ -9,7 +9,7 @@ struct Point {
     y: int32;
 }
 
-@noinline
+@noinline // so the returned cell is shown: inlined, the compiler places no slot for it
 fun packOuter(a: int, b: int): cell {
     var inner = beginCell().storeUint(a, 16).endCell();
     var maybe: cell? = b > 0 ? beginCell().storeUint(b, 16).endCell() : null;

@@ -36,8 +36,9 @@
 //!    cut are compared. The report counts both kinds of step apart from
 //!    the steps compared in full;
 //! 3. **exception** — the code of an exception the instruction raised
-//!    itself (the node does not report one an explicit `THROW*` raises; its
-//!    effect is in the next step's position and stack);
+//!    itself, and of a second one raised while handling it (a double
+//!    exception); the node does not report one an explicit `THROW*` raises,
+//!    whose effect is in the next step's position and stack;
 //! 4. **gas** — the gas remaining after the instruction (the node logs none
 //!    after an instruction that raised an exception; the gas it cost is in
 //!    the next step's figure, or the run's gas used);
@@ -72,6 +73,9 @@ pub struct NodeStep {
     /// The code of the exception the instruction raised itself (not by an
     /// explicit `THROW*`, which the node does not report).
     pub raised: Option<i32>,
+    /// The code of a second exception raised while handling `raised` (a
+    /// double exception), which ends the run.
+    pub raised_while_handling: Option<i32>,
     /// The node cut its log line short (it truncates lines at 128 KiB, which
     /// a continuation's rendering can fill): `stack` holds only the values
     /// before the cut, bottom first.
@@ -257,6 +261,7 @@ fn parse_log(log: &str, compact: bool) -> Vec<NodeStep> {
                 instruction: String::new(),
                 gas_after: None,
                 raised: None,
+                raised_while_handling: None,
                 stack_truncated: truncated,
                 compact,
             });
@@ -278,6 +283,13 @@ fn parse_log(log: &str, compact: bool) -> Vec<NodeStep> {
         } else if let Some(rest) = line.strip_prefix("handling exception code ") {
             if let Some(s) = steps.last_mut() {
                 s.raised = rest.split(':').next().and_then(|c| c.trim().parse().ok());
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("exception ")
+            .and_then(|r| r.split_once(" while handling exception"))
+        {
+            if let Some(s) = steps.last_mut() {
+                s.raised_while_handling = rest.0.trim().parse().ok();
             }
         } else if let Some(rest) = line.strip_prefix("gas remaining: ") {
             if let Some(s) = steps.last_mut() {
@@ -581,16 +593,22 @@ pub fn compare(ours: &[VmStep], run: &Execution, node: &NodeRun) -> Report {
             return report;
         }
         // An exception the instruction raised itself, not by a THROW*.
-        let mine = run
+        let mine: Vec<i32> = run
             .exceptions
             .iter()
-            .find(|e| e.step == i && !o.instruction.starts_with("THROW"))
-            .map(|e| e.code);
-        if mine != n.raised {
+            .filter(|e| e.step == i && !o.instruction.starts_with("THROW"))
+            .map(|e| e.code)
+            .collect();
+        let theirs: Vec<i32> = n
+            .raised
+            .into_iter()
+            .chain(n.raised_while_handling)
+            .collect();
+        if mine != theirs {
             report.first_disagreement = Some(differ(
                 "exception",
                 format!("{mine:?}"),
-                format!("{:?}", n.raised),
+                format!("{theirs:?}"),
             ));
             return report;
         }

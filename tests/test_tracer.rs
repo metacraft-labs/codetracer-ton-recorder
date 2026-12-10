@@ -228,6 +228,36 @@ const PINS: &[Pin] = &[
         never_step: &["10", "17", "29"],
         io: &["TraceLogEvent: TVM exception 7 caught (step 20)", "Error: TVM exception 13: the run ended with exit code 13"],
     },
+    // divide(100, 0) raises integer overflow (4) at line 14; jumping to
+    // the installed handler, which needs three stack values, raises a stack
+    // underflow (2), which ends the run with code 2, as on the node.
+    Pin {
+        file: "double_exception_test.tolk",
+        flags: "--arg 0",
+        exit_code: 2,
+        source_steps: 5,
+        calls: &[
+            "main(divisor=0) -> <no value>",
+            "divide(a=100, b=0) -> <no value>",
+        ],
+        must_step: &["17", "18", "19", "13", "14"],
+        never_step: &[],
+        io: &[
+            "TraceLogEvent: TVM exception 4 could not be handled (step 8): handling it raised exception 2",
+            "Error: TVM exception 2: the run ended with exit code 2",
+        ],
+    },
+    // 100 / 5: nothing is raised.
+    Pin {
+        file: "double_exception_test.tolk",
+        flags: "--arg 5",
+        exit_code: 0,
+        source_steps: 6,
+        calls: &["main(divisor=5) -> 20", "divide(a=100, b=5) -> 20"],
+        must_step: &["17", "18", "19", "13", "14"],
+        never_step: &[],
+        io: &[],
+    },
     // divide(100, 0) raises integer overflow (4) at line 10, which the catch
     // turns into 1004 at line 18; storeUint(1004, 3) then raises a range
     // check (5) at line 20 that nothing catches, so line 21 never runs.
@@ -808,6 +838,7 @@ fixture_tests! {
     test_cell_ops_test_via_ct_print_full => "cell_ops_test.tolk",
     test_contract_entrypoints_test_via_ct_print_full => "contract_entrypoints_test.tolk",
     test_control_flow_test_via_ct_print_full => "control_flow_test.tolk",
+    test_double_exception_test_via_ct_print_full => "double_exception_test.tolk",
     test_error_paths_test_via_ct_print_full => "error_paths_test.tolk",
     test_flow_test_via_ct_print_full => "flow_test.tolk",
     test_implicit_exceptions_test_via_ct_print_full => "implicit_exceptions_test.tolk",

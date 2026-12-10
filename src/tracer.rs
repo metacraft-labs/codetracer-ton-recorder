@@ -181,8 +181,20 @@ impl<'a> TraceBuilder<'a> {
         for (i, step) in steps.iter().enumerate() {
             self.on_step(step);
             self.storage_event(step, steps.get(i + 1), run);
-            for ex in exceptions.iter().filter(|e| e.step == step.index) {
-                if !ex.ended_run {
+            let here: Vec<&RaisedException> =
+                exceptions.iter().filter(|e| e.step == step.index).collect();
+            for (j, ex) in here.iter().enumerate() {
+                if here.get(j + 1).is_some_and(|next| next.ended_run) && !ex.ended_run {
+                    // Handling it raised another exception, which ended the run.
+                    self.writer.register_special_event(
+                        EventLogKind::TraceLogEvent,
+                        "tvm_exception_unhandled",
+                        &format!(
+                            "TVM exception {} could not be handled (step {}): handling it raised exception {}",
+                            ex.code, ex.step, here[j + 1].code
+                        ),
+                    );
+                } else if !ex.ended_run {
                     self.writer.register_special_event(
                         EventLogKind::TraceLogEvent,
                         "tvm_exception_caught",

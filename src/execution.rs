@@ -395,6 +395,7 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
             ));
         }
         let mut raised = None;
+        let mut while_handling = None;
         res = match vm.step() {
             Ok(r) => {
                 if is_throw && r != 0 {
@@ -428,7 +429,15 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
                         vm.steps += 1;
                         vm.throw_out_of_gas()
                     }
-                    Err(_) => exception.as_exit_code(),
+                    // A second exception while jumping to the handler (a
+                    // double exception) ends the run. The node's VM ends it
+                    // with the second exception's code; tycho-vm's own run
+                    // loop returns the first's. The node is the reference.
+                    Err(second) => {
+                        let second = second.as_exception();
+                        while_handling = Some(second as i32);
+                        second.as_exit_code()
+                    }
                 }
             }
         };
@@ -436,7 +445,16 @@ pub fn execute(params: &ExecParams, observer: &mut dyn StepObserver) -> Result<E
             let ex = RaisedException {
                 step: index,
                 code,
-                ended_run: res != 0,
+                ended_run: res != 0 && while_handling.is_none(),
+            };
+            observer.on_exception(&ex);
+            exceptions.push(ex);
+        }
+        if let Some(code) = while_handling {
+            let ex = RaisedException {
+                step: index,
+                code,
+                ended_run: true,
             };
             observer.on_exception(&ex);
             exceptions.push(ex);

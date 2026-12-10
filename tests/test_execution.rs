@@ -494,13 +494,18 @@ fn test_a_cell_that_cannot_be_typed_is_shown_untyped() {
 #[test]
 fn test_raised_exceptions_carry_their_codes() {
     for (file, values, caught, uncaught) in [
-        ("error_paths_test.tolk", [7, 7], 7, 13),
-        ("implicit_exceptions_test.tolk", [0, 3], 4, 5),
+        ("error_paths_test.tolk", &[7, 7][..], 7, 13),
+        ("implicit_exceptions_test.tolk", &[0, 3][..], 4, 5),
+        // A double exception: 4 is raised and could not be handled, since
+        // handling it raised 2, which ends the run (as on the node).
+        ("double_exception_test.tolk", &[0][..], 4, 2),
     ] {
         let compiled = codetracer_ton_recorder::compile::compile(&fixture(file)).unwrap();
-        let params = exec_params(&compiled, &args(&values)).unwrap();
+        let params = exec_params(&compiled, &args(values)).unwrap();
         let run = execute(&params, &mut CollectSteps::default()).unwrap();
         assert_eq!(run.exit_code, uncaught, "{file}");
+        let ended: Vec<bool> = run.exceptions.iter().map(|e| e.ended_run).collect();
+        assert_eq!(ended, vec![false, true], "{file}: {:?}", run.exceptions);
         let codes: Vec<i32> = run.exceptions.iter().map(|e| e.code).collect();
         assert_eq!(
             codes,
