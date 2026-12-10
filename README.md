@@ -77,6 +77,8 @@ Every run uses a fixed, reproducible context, the same on both VMs: TVM version 
 
 Values are decoded to their Tolk types: integers, `bool`, `address`, structs (generic ones included), tensors, TVM tuples, unions, nullables, `string`, and a `Cell<T>` holding exactly a `T`. Anything else — a plain `cell`, `slice` or `builder`, a cell that does not hold its declared type — is shown as it is on the stack (`x{…} refs=n`), never as a guessed type. A variable is shown only when the compiler's stack layout at that step places it. An inlined call whose result goes straight into a variable, and a call a TVM exception unwound, have their return value shown as no value; so does an argument the compiler folded into an inlined body. A program with two functions that compile to identical code is refused, since the compiler's marks cannot say which of them ran. A branch that compiles to no instruction of its own has no step. Calls into child VMs (`RUNVM`) are not supported.
 
+The execution itself is limited in three ways. It is pinned to TVM version 12 on both VMs, whatever version a network's configuration (ConfigParam 8) names; a settled transaction would have to run at its block's version, which this recorder does not do. No transaction is emulated: an entry point runs as a get-method call does, so `in.valueCoins`, `in.senderAddress` and the other inbound-message fields read their get-method defaults, not a message's values, and no action phase or bounce follows the run. Each step's code position is observed and compared by the oracle, but the trace records only source lines: the trace format's writer does not yet store program counters.
+
 ### Architecture
 
 * `compile.rs` — runs the Tolk compiler, reads the code and its debug information
