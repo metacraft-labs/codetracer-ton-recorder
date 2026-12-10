@@ -267,36 +267,24 @@ enum Value {
         type_name: String,
         fields: Vec<(String, Value)>,
     },
-    /// In-progress TON Builder.  `payload` records the integer
-    /// arguments handed to `storeInt` / `storeUint` / `storeAddress`
-    /// calls in the order they were appended; the Slice produced by
-    /// `cell.beginParse()` consumes them via `loadInt` /
-    /// `loadAddress` in the same order.  `refs` is a parallel queue
-    /// of sub-cells appended by `storeRef` / `storeMaybeRef`;
-    /// `loadRef` / `loadMaybeRef` pop from the front via a separate
-    /// cursor maintained on the Slice side.  This is a recorder-side
-    /// abstraction — no real cell bits are constructed — but it's
-    /// sufficient to round-trip the values used in
-    /// `cell_ops_test.tolk` and `builder_refs_test.tolk`.
-    Builder {
-        payload: Vec<i64>,
-        refs: Vec<Vec<i64>>,
-    },
+    /// In-progress TON Builder: the items handed to `storeInt` /
+    /// `storeUint` / `storeCoins` / `storeAddress` in the order they
+    /// were appended, and the sub-cells appended by `storeRef` /
+    /// `storeMaybeRef`.  The Slice produced by `cell.beginParse()`
+    /// reads them back in the same order.  This is a recorder-side
+    /// abstraction — no real cell bits are constructed — but it is
+    /// sufficient to round-trip the values the fixtures store.
+    Builder(CellData),
     /// Finalised cell, produced by `Builder::endCell` or a chained
     /// `beginCell().storeInt(...).endCell()` expression.
-    Cell {
-        payload: Vec<i64>,
-        refs: Vec<Vec<i64>>,
-    },
-    /// Read-cursor slice produced by `Cell::beginParse`.  `payload`
-    /// is the same data the originating cell carried; `pos` advances
-    /// as `loadInt(N)` calls consume entries.  `refs` is the
-    /// parallel ref queue inherited from the cell; `ref_pos`
-    /// advances as `loadRef` / `loadMaybeRef` consume sub-cells.
+    Cell(CellData),
+    /// Read-cursor slice produced by `Cell::beginParse`: the data the
+    /// originating cell carried, with `pos` advancing as `load*` calls
+    /// consume items and `ref_pos` as `loadRef` / `loadMaybeRef`
+    /// consume refs.
     Slice {
-        payload: Vec<i64>,
+        data: CellData,
         pos: usize,
-        refs: Vec<Vec<i64>>,
         ref_pos: usize,
     },
     /// A `slice` produced from a Tolk source-level string literal —
@@ -343,6 +331,56 @@ enum Value {
         inner: String,
         value: Option<Box<Value>>,
     },
+}
+
+/// One item of a cell's data, in store order.  Each `store*` call
+/// appends one item and the matching `load*` call reads it back; the
+/// item keeps the kind it was stored as, so a cell shows an address as
+/// an address rather than as a bare integer.
+#[derive(Debug, Clone, PartialEq)]
+enum CellItem {
+    /// `storeInt` / `storeUint`.
+    Int(i64),
+    /// `storeCoins`.
+    Coins(i64),
+    /// `storeAddress`.
+    Address { workchain: i64, hash: i64 },
+}
+
+impl CellItem {
+    /// The item's numeric value, for the integer loaders.
+    fn as_i64(&self) -> i64 {
+        match self {
+            CellItem::Int(i) | CellItem::Coins(i) => *i,
+            CellItem::Address { hash, .. } => *hash,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            CellItem::Int(i) => i.to_string(),
+            CellItem::Coins(i) => format!("coins({i})"),
+            CellItem::Address { workchain, hash } => format!("addr({workchain}, {hash})"),
+        }
+    }
+}
+
+/// The contents of a TON cell: its data items and its refs, both in
+/// store order.  A ref is `None` where `storeMaybeRef` stored `null`.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CellData {
+    items: Vec<CellItem>,
+    refs: Vec<Option<CellData>>,
+}
+
+impl CellData {
+    /// What a slice has not consumed yet, as a cell of its own.
+    fn remainder(&self, pos: usize, ref_pos: usize) -> CellData {
+        CellData {
+            items: self.items.get(pos..).unwrap_or_default().to_vec(),
+            refs: self.refs.get(ref_pos..).unwrap_or_default().to_vec(),
+        }
+    }
 }
 
 /// Encoding selector for `Value::SliceLit`.  Tolk's source-level
@@ -787,28 +825,23 @@ impl TolkTracer {
             // but the int round-trip is what `cell_ops_test.tolk`
             // exercises and the only payload downstream tools render
             // today.
-            Value::Builder { payload, refs } => {
+            Value::Builder(data) => {
                 let type_id = self.ensure_raw_type_id("TolkBuilder");
                 ValueRecord::Raw {
-                    r: format_payload_with_refs("Builder", payload, refs),
+                    r: format_cell("Builder", data),
                     type_id,
                 }
             }
-            Value::Cell { payload, refs } => {
+            Value::Cell(data) => {
                 let type_id = self.ensure_raw_type_id("TolkCell");
                 ValueRecord::Raw {
-                    r: format_payload_with_refs("Cell", payload, refs),
+                    r: format_cell("Cell", data),
                     type_id,
                 }
             }
-            Value::Slice {
-                payload,
-                pos,
-                refs,
-                ref_pos,
-            } => {
+            Value::Slice { data, pos, ref_pos } => {
                 let type_id = self.ensure_raw_type_id("TolkSlice");
-                let mut text = format_payload_with_refs("Slice", payload, refs);
+                let mut text = format_cell("Slice", data);
                 text.push_str(&format!(" @{pos}/r{ref_pos}"));
                 ValueRecord::Raw { r: text, type_id }
             }
@@ -1750,35 +1783,27 @@ impl TolkTracer {
             }
 
             if name == "beginCell" && args.is_empty() {
-                return Ok(Some(Value::Builder {
-                    payload: Vec::new(),
-                    refs: Vec::new(),
-                }));
+                return Ok(Some(Value::Builder(CellData::default())));
             }
             if (name == "get_data" || name == "load_data") && args.is_empty() {
-                let (payload, refs) = match &self.storage_data {
-                    Some(Value::Cell { payload, refs }) => (payload.clone(), refs.clone()),
-                    Some(Value::Builder { payload, refs }) => (payload.clone(), refs.clone()),
-                    _ => (Vec::new(), Vec::new()),
+                let data = match &self.storage_data {
+                    Some(Value::Cell(data)) | Some(Value::Builder(data)) => data.clone(),
+                    _ => CellData::default(),
                 };
-                let summary = format_payload_with_refs("Cell", &payload, &refs);
+                let summary = format_cell("Cell", &data);
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::Read,
                     "TolkStorage",
                     &format!("{name}: {summary}"),
                 );
-                return Ok(Some(Value::Cell { payload, refs }));
+                return Ok(Some(Value::Cell(data)));
             }
             if (name == "set_data" || name == "save_data") && args.len() == 1 {
                 if let Some(val) = self.eval_expr_to_value(&args[0], env, source_path, func_map)? {
                     let summary = match &val {
-                        Value::Cell { payload, refs } => {
-                            format_payload_with_refs("Cell", payload, refs)
-                        }
-                        Value::Builder { payload, refs } => {
-                            format_payload_with_refs("Builder", payload, refs)
-                        }
+                        Value::Cell(data) => format_cell("Cell", data),
+                        Value::Builder(data) => format_cell("Builder", data),
                         _ => "<non-cell>".to_string(),
                     };
                     TraceWriter::register_special_event(
@@ -1795,10 +1820,7 @@ impl TolkTracer {
                 // through to the int-only TVM path.  An empty `Cell`
                 // is harmless because the call doesn't show up on a
                 // value-bearing RHS.
-                return Ok(Some(Value::Cell {
-                    payload: Vec::new(),
-                    refs: Vec::new(),
-                }));
+                return Ok(Some(Value::Cell(CellData::default())));
             }
         }
 
@@ -1828,178 +1850,167 @@ impl TolkTracer {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            // Project the int-bearing args for the legacy int-only
-            // shapes (storeInt / storeUint / loadInt / ...).
-            let arg_ints: Vec<Option<i64>> = arg_value_records
-                .iter()
-                .map(|v| v.as_ref().and_then(|x| x.as_i64()))
-                .collect();
-
+            // The builder data a `store*` method appends to.
+            let builder_data = |base: Value| match base {
+                Value::Builder(data) | Value::Cell(data) => Some(data),
+                _ => None,
+            };
             match method {
-                "storeInt" | "storeUint" => {
-                    let (mut payload, refs) = match base {
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Cell { payload, refs } => (payload, refs),
-                        _ => return Ok(None),
+                "storeInt" | "storeUint" | "storeCoins" | "storeAddress" => {
+                    let Some(mut data) = builder_data(base) else {
+                        return Ok(None);
                     };
-                    if let Some(Some(v)) = arg_ints.first() {
-                        payload.push(*v);
+                    let item = match (method, arg_value_records.first().cloned().flatten()) {
+                        // `storeAddress` takes an `address`; a bare int
+                        // is lifted to one the way a typed binding is.
+                        ("storeAddress", Some(Value::Address { workchain, hash })) => {
+                            Some(CellItem::Address { workchain, hash })
+                        }
+                        ("storeAddress", Some(v)) => v
+                            .as_i64()
+                            .map(|hash| CellItem::Address { workchain: 0, hash }),
+                        ("storeCoins", Some(v)) => v.as_i64().map(CellItem::Coins),
+                        (_, Some(v)) => v.as_i64().map(CellItem::Int),
+                        (_, None) => None,
+                    };
+                    if let Some(item) = item {
+                        data.items.push(item);
                     }
-                    return Ok(Some(Value::Builder { payload, refs }));
+                    return Ok(Some(Value::Builder(data)));
                 }
                 // `storeRef(<cell>)`: append the entire ref-cell to
-                // the builder's ref queue.  `storeMaybeRef(<cell>)`:
-                // same as storeRef when the arg is a real cell;
-                // appends an empty marker cell when the arg is
-                // missing / unresolvable (TON's null-ref convention).
-                // `storeSlice(<slice>)`: flatten the slice's
-                // remaining payload onto the builder's int payload
-                // (Tolk's bit-level concat); refs from the slice are
-                // appended to the builder's ref queue.
+                // the builder's ref queue.  `storeMaybeRef(<cell?>)`:
+                // the same for a cell, and a `null` ref for `null`
+                // (TON's absent maybe-ref).  `storeSlice(<slice>)`:
+                // append the slice's unconsumed items and refs to the
+                // builder (Tolk's bit-level concat).
                 "storeRef" | "storeMaybeRef" => {
-                    let (payload, mut refs) = match base {
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Cell { payload, refs } => (payload, refs),
-                        _ => return Ok(None),
+                    let Some(mut data) = builder_data(base) else {
+                        return Ok(None);
                     };
-                    let ref_payload = match arg_value_records.first().and_then(|v| v.clone()) {
-                        Some(Value::Cell { payload: p, .. }) => p,
-                        Some(Value::Builder { payload: p, .. }) => p,
+                    let stored = match arg_value_records.first().cloned().flatten() {
+                        Some(Value::Cell(c)) | Some(Value::Builder(c)) => Some(c),
+                        Some(Value::Nullable {
+                            value: Some(inner), ..
+                        }) => match *inner {
+                            Value::Cell(c) | Value::Builder(c) => Some(c),
+                            _ => None,
+                        },
                         Some(Value::Slice {
-                            payload: p, pos, ..
-                        }) => {
-                            // Drain the slice's remaining int payload
-                            // (positions >= pos).  This matches the
-                            // TON convention that a slice converted
-                            // to a ref carries only its unconsumed
-                            // tail.
-                            p[pos..].to_vec()
+                            data: sd,
+                            pos,
+                            ref_pos,
+                        }) => Some(sd.remainder(pos, ref_pos)),
+                        Some(Value::Null) | Some(Value::Nullable { value: None, .. })
+                            if method == "storeMaybeRef" =>
+                        {
+                            None
                         }
-                        Some(Value::Int(v)) => vec![v],
-                        _ => Vec::new(),
+                        Some(Value::Int(v)) => Some(CellData {
+                            items: vec![CellItem::Int(v)],
+                            refs: Vec::new(),
+                        }),
+                        _ => Some(CellData::default()),
                     };
-                    refs.push(ref_payload);
-                    return Ok(Some(Value::Builder { payload, refs }));
+                    data.refs.push(stored);
+                    return Ok(Some(Value::Builder(data)));
                 }
                 "storeSlice" => {
-                    let (mut payload, mut refs) = match base {
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Cell { payload, refs } => (payload, refs),
-                        _ => return Ok(None),
+                    let Some(mut data) = builder_data(base) else {
+                        return Ok(None);
                     };
                     if let Some(Some(Value::Slice {
-                        payload: sp,
+                        data: sd,
                         pos,
-                        refs: sr,
                         ref_pos,
                     })) = arg_value_records.first().cloned()
                     {
-                        payload.extend_from_slice(&sp[pos..]);
-                        for r in sr.into_iter().skip(ref_pos) {
-                            refs.push(r);
-                        }
+                        let rest = sd.remainder(pos, ref_pos);
+                        data.items.extend(rest.items);
+                        data.refs.extend(rest.refs);
                     }
-                    return Ok(Some(Value::Builder { payload, refs }));
-                }
-                // `storeAddress(<int>)`: TON's wallet/account address
-                // surfaces here as a single int (the recorder doesn't
-                // model the bit-level address wire format; the int
-                // round-trip is what every fixture verifies).  Mirrors
-                // `storeInt` semantically but is broken out so the
-                // diff-against-source is readable.
-                "storeAddress" => {
-                    let (mut payload, refs) = match base {
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Cell { payload, refs } => (payload, refs),
-                        _ => return Ok(None),
-                    };
-                    if let Some(Some(v)) = arg_ints.first() {
-                        payload.push(*v);
-                    }
-                    return Ok(Some(Value::Builder { payload, refs }));
+                    return Ok(Some(Value::Builder(data)));
                 }
                 "endCell" => {
-                    let (payload, refs) = match base {
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Cell { payload, refs } => (payload, refs),
-                        _ => return Ok(None),
+                    let Some(data) = builder_data(base) else {
+                        return Ok(None);
                     };
-                    return Ok(Some(Value::Cell { payload, refs }));
+                    return Ok(Some(Value::Cell(data)));
                 }
                 "beginParse" => {
-                    let (payload, refs) = match base {
-                        Value::Cell { payload, refs } => (payload, refs),
-                        Value::Builder { payload, refs } => (payload, refs),
-                        Value::Slice { payload, refs, .. } => (payload, refs),
+                    let data = match base {
+                        Value::Cell(data) | Value::Builder(data) => data,
+                        Value::Slice { data, .. } => data,
                         _ => return Ok(None),
                     };
                     return Ok(Some(Value::Slice {
-                        payload,
+                        data,
                         pos: 0,
-                        refs,
                         ref_pos: 0,
                     }));
                 }
-                "loadInt" | "loadUint" | "loadAddress" => {
-                    let (payload, pos, refs, ref_pos) = match base {
-                        Value::Slice {
-                            payload,
-                            pos,
-                            refs,
-                            ref_pos,
-                        } => (payload, pos, refs, ref_pos),
-                        _ => return Ok(None),
+                // `loadInt` / `loadUint` / `loadCoins` / `loadAddress`:
+                // read the next item as the loader's type.  A missing
+                // item reads as 0 (the recorder's "best-effort, never
+                // panic" discipline).
+                "loadInt" | "loadUint" | "loadCoins" | "loadAddress" => {
+                    let Value::Slice { data, pos, ref_pos } = base else {
+                        return Ok(None);
                     };
-                    let value = payload.get(pos).copied().unwrap_or(0);
+                    let item = data.items.get(pos).cloned();
+                    let value = match (method, item) {
+                        ("loadAddress", Some(CellItem::Address { workchain, hash })) => {
+                            Value::Address { workchain, hash }
+                        }
+                        ("loadAddress", other) => Value::Address {
+                            workchain: 0,
+                            hash: other.map(|i| i.as_i64()).unwrap_or(0),
+                        },
+                        ("loadCoins", other) => Value::Coin(other.map(|i| i.as_i64()).unwrap_or(0)),
+                        (_, other) => Value::Int(other.map(|i| i.as_i64()).unwrap_or(0)),
+                    };
                     let new_slice = Value::Slice {
-                        payload,
+                        data,
                         pos: pos + 1,
-                        refs,
                         ref_pos,
                     };
                     // If the LHS was a simple identifier, mutate the
-                    // env so subsequent `loadInt`/`loadAddress` calls
-                    // advance the cursor.  Anything more complex
-                    // (chained calls, expressions) just yields the
-                    // int — the caller can't observe the slice
-                    // anyway.
+                    // env so subsequent loads advance the cursor.
+                    // Anything more complex (chained calls,
+                    // expressions) just yields the value — the caller
+                    // can't observe the slice anyway.
                     let lhs_ident = lhs_str.trim();
                     if is_simple_identifier(lhs_ident) {
                         env.insert(lhs_ident.to_string(), new_slice);
                     }
-                    return Ok(Some(Value::Int(value)));
+                    return Ok(Some(value));
                 }
-                // `loadRef()` / `loadMaybeRef()`: pop the next sub-
-                // cell from the slice's ref queue.  Returns an empty
-                // Cell when exhausted (matches the recorder's
-                // "best-effort, never panic" discipline).  As with
-                // `loadInt`, mutate the env when the LHS is a simple
-                // identifier so subsequent loads see the advanced
-                // ref cursor.
+                // `loadRef()` / `loadMaybeRef()`: pop the next ref from
+                // the slice's ref queue.  `loadMaybeRef` reads an absent
+                // maybe-ref as `null`; an exhausted queue (or `loadRef`
+                // on an absent ref) reads as an empty Cell, matching
+                // the recorder's "best-effort, never panic" discipline.
+                // As with the item loaders, mutate the env when the LHS
+                // is a simple identifier so subsequent loads see the
+                // advanced ref cursor.
                 "loadRef" | "loadMaybeRef" => {
-                    let (payload, pos, refs, ref_pos) = match base {
-                        Value::Slice {
-                            payload,
-                            pos,
-                            refs,
-                            ref_pos,
-                        } => (payload, pos, refs, ref_pos),
-                        _ => return Ok(None),
+                    let Value::Slice { data, pos, ref_pos } = base else {
+                        return Ok(None);
                     };
-                    let popped = refs.get(ref_pos).cloned().unwrap_or_default();
+                    let popped = data.refs.get(ref_pos).cloned();
                     let new_slice = Value::Slice {
-                        payload,
+                        data,
                         pos,
-                        refs,
                         ref_pos: ref_pos + 1,
                     };
                     let lhs_ident = lhs_str.trim();
                     if is_simple_identifier(lhs_ident) {
                         env.insert(lhs_ident.to_string(), new_slice);
                     }
-                    return Ok(Some(Value::Cell {
-                        payload: popped,
-                        refs: Vec::new(),
+                    return Ok(Some(match (method, popped) {
+                        (_, Some(Some(cell))) => Value::Cell(cell),
+                        ("loadMaybeRef", Some(None)) => Value::Null,
+                        _ => Value::Cell(CellData::default()),
                     }));
                 }
                 _ => {
@@ -2094,30 +2105,26 @@ enum BlockExit {
 /// `test-programs/tolk/` while still keeping the recorder bounded.
 const LOOP_ITERATION_BOUND: u32 = 10_000;
 
-/// Format a Builder/Cell/Slice payload as a human-readable string for
-/// the on-trace `ValueRecord::Raw.r` field.  The payload is the ordered
-/// int list round-tripped through `storeInt` / `loadInt`.
-fn format_payload(kind: &'static str, payload: &[i64]) -> String {
-    if payload.is_empty() {
-        format!("{kind}([])")
-    } else {
-        let parts: Vec<String> = payload.iter().map(|v| v.to_string()).collect();
-        format!("{kind}([{}])", parts.join(", "))
-    }
-}
-
-/// Format a Builder/Cell/Slice payload that may carry sub-cell refs
-/// (`builder_refs_test.tolk`).  When `refs` is empty the output
-/// matches `format_payload` exactly so the cell-ops fixture's pinned
-/// payload strings continue to round-trip; when refs are present they
-/// are appended as `refs=[Cell(...), ...]` after the int payload.
-fn format_payload_with_refs(kind: &'static str, payload: &[i64], refs: &[Vec<i64>]) -> String {
-    let head = format_payload(kind, payload);
-    if refs.is_empty() {
+/// Format a Builder/Cell/Slice as a human-readable string for the
+/// on-trace `ValueRecord::Raw.r` field: `Kind([items])` in store order
+/// (an int as itself, `coins(N)`, `addr(<workchain>, <hash>)`), then
+/// ` refs=[...]` when the cell has refs, each a nested `Cell(...)` or
+/// `null` for an absent maybe-ref.
+fn format_cell(kind: &'static str, data: &CellData) -> String {
+    let items: Vec<String> = data.items.iter().map(CellItem::render).collect();
+    let head = format!("{kind}([{}])", items.join(", "));
+    if data.refs.is_empty() {
         return head;
     }
-    let parts: Vec<String> = refs.iter().map(|r| format_payload("Cell", r)).collect();
-    format!("{head} refs=[{}]", parts.join(", "))
+    let refs: Vec<String> = data
+        .refs
+        .iter()
+        .map(|r| match r {
+            Some(cell) => format_cell("Cell", cell),
+            None => "null".to_string(),
+        })
+        .collect();
+    format!("{head} refs=[{}]", refs.join(", "))
 }
 
 /// Project a structured `Value` env down to the int-only sub-env that
@@ -3007,7 +3014,7 @@ fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
 /// The exact integer values are recorder-side conventions chosen for
 /// strict-test pinning: `coin = 1_000_000_000` (one TON in nanoton),
 /// `address = (0, 0xBEEF)`, `cell = [0xCAFE]` so `cell.beginParse().
-/// loadAddress()` returns 51966 = 0xCAFE.
+/// loadAddress()` reads the address (0, 51966 = 0xCAFE).
 fn synthesize_entry_arg(param_type: &str, msg_op_code: Option<i64>) -> Value {
     match param_type {
         "coin" => Value::Coin(1_000_000_000),
@@ -3015,22 +3022,18 @@ fn synthesize_entry_arg(param_type: &str, msg_op_code: Option<i64>) -> Value {
             workchain: 0,
             hash: 0xBEEF,
         },
-        "cell" => Value::Cell {
-            payload: vec![0xCAFE],
+        "cell" => Value::Cell(CellData {
+            items: vec![CellItem::Int(0xCAFE)],
             refs: Vec::new(),
-        },
-        "slice" => {
-            let payload = match msg_op_code {
-                Some(op) => vec![op],
-                None => Vec::new(),
-            };
-            Value::Slice {
-                payload,
-                pos: 0,
+        }),
+        "slice" => Value::Slice {
+            data: CellData {
+                items: msg_op_code.map(CellItem::Int).into_iter().collect(),
                 refs: Vec::new(),
-                ref_pos: 0,
-            }
-        }
+            },
+            pos: 0,
+            ref_pos: 0,
+        },
         _ => Value::Int(0),
     }
 }
@@ -3919,6 +3922,39 @@ fun main(): int {
         assert_eq!(call_type_args(" max<int>(3, 5) "), vec!["int"]);
         assert!(call_type_args("compute()").is_empty());
         assert!(call_type_args("a < b").is_empty());
+    }
+
+    /// A cell renders its items in store order (an int as itself, coins
+    /// and an address by kind) and then its refs, an absent maybe-ref
+    /// as `null`; a cell without refs renders without a `refs=` part.
+    #[test]
+    fn test_format_cell_renders_items_and_refs() {
+        let sub = CellData {
+            items: vec![CellItem::Int(101)],
+            refs: Vec::new(),
+        };
+        assert_eq!(format_cell("Cell", &CellData::default()), "Cell([])");
+        assert_eq!(format_cell("Cell", &sub), "Cell([101])");
+        let outer = CellData {
+            items: vec![
+                CellItem::Int(-7),
+                CellItem::Coins(500),
+                CellItem::Address {
+                    workchain: -1,
+                    hash: 48879,
+                },
+            ],
+            refs: vec![Some(sub.clone()), None],
+        };
+        assert_eq!(
+            format_cell("Builder", &outer),
+            "Builder([-7, coins(500), addr(-1, 48879)]) refs=[Cell([101]), null]"
+        );
+        assert_eq!(
+            format_cell("Slice", &outer.remainder(2, 1)),
+            "Slice([addr(-1, 48879)]) refs=[null]"
+        );
+        assert_eq!(format_cell("Slice", &sub.remainder(5, 5)), "Slice([])");
     }
 
     /// Every guard spelling parses to a `GatedThrow` that keeps the

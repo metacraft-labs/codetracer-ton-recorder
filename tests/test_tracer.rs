@@ -2069,21 +2069,23 @@ fn test_throw_unless_throw_if_test_via_ct_print_full() {
 // --- builder_refs_test.tolk ------------------------------------------------
 
 /// Records `builder_refs_test.tolk` and pins the recorder's
-/// extended Builder/Slice ref-bearing op coverage.  Where
-/// `cell_ops_test.tolk` exercised only int-flat payloads, this
-/// fixture drives `storeRef` / `loadRef` (sub-cell append + pop),
-/// `storeAddress` / `loadAddress` (address-shaped scalars), and the
-/// recorder's parallel ref-queue cursor on the Slice ValueRecord.
+/// ref-bearing Builder/Slice coverage.  Where `cell_ops_test.tolk`
+/// exercised only int-flat payloads, this fixture drives `storeRef` /
+/// `loadRef` (sub-cell append + read), `storeMaybeRef` /
+/// `loadMaybeRef` with a present and an absent (`null`) ref, and
+/// `storeAddress` / `loadAddress` with a typed `address`.
 ///
-/// Spec-compliant recording surfaces:
-///   * each Builder/Cell/Slice's ref queue alongside its int payload
-///     (`Cell([200, 51966]) refs=[Cell([101])]`) so the trace shape
-///     diverges visibly from the no-ref `cell_ops_test.tolk` outputs,
-///   * `loadRef()` returning the sub-cell with the exact int payload
-///     stored at the source site (`Cell([101])`),
-///   * `loadAddress()` returning the stored address scalar as a real
-///     Int ValueRecord (51966 = 0xCAFE; the fixture uses decimal so
-///     it parses through the int-only TVM expression compiler).
+/// Pinned recording surfaces:
+///   * each Builder/Cell/Slice's refs alongside its items
+///     (`Cell([200, addr(0, 48879)]) refs=[Cell([101]), Cell([101]), null]`),
+///     an absent maybe-ref as `null` and the address as
+///     `addr(<workchain>, <hash>)`,
+///   * `loadRef().beginParse()` reading the sub-cell stored at the
+///     source site (`Slice([101])`),
+///   * `loadMaybeRef()` reading the present ref as a `cell?` holding
+///     the cell and the absent one as a `cell?` holding `null`,
+///   * `loadAddress()` reading the stored address back as an address
+///     (0xBEEF = 48879, the recorder's `myAddress()`).
 #[test]
 fn test_builder_refs_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -2116,7 +2118,7 @@ fn test_builder_refs_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(24), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(30), "steps; counts={counts}");
     // 4 program calls + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
@@ -2126,8 +2128,8 @@ fn test_builder_refs_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 24 steps + 5 call_entry + 5 call_exit = 34 events.
-    assert_eq!(events.len(), 34, "events.len()");
+    // 30 steps + 5 call_entry + 5 call_exit = 40 events.
+    assert_eq!(events.len(), 40, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2142,9 +2144,8 @@ fn test_builder_refs_test_via_ct_print_full() {
     );
 
     // Per-binding (varname, ValueRecord::kind) trail.  Cell / Slice /
-    // Builder shapes surface as Raw.  This is the strict equivalent
-    // of cell_ops_test's `var_kinds` assertion but extended with the
-    // ref-queue annotations.
+    // Builder shapes surface as Raw, `cell?` as Variant and `address`
+    // as Struct.
     let var_kinds: Vec<(String, String)> = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -2171,20 +2172,27 @@ fn test_builder_refs_test_via_ct_print_full() {
             ("inner".into(), "Raw".into()),
             // pack_outer(): receives inner from pack_inner(), builds outer.
             ("inner".into(), "Raw".into()),
+            ("maybe_inner".into(), "Variant".into()),
+            ("nothing".into(), "Variant".into()),
+            ("me".into(), "Struct".into()),
             ("ob".into(), "Raw".into()),
             ("ob1".into(), "Raw".into()),
             ("ob2".into(), "Raw".into()),
             ("ob3".into(), "Raw".into()),
+            ("ob4".into(), "Raw".into()),
+            ("ob5".into(), "Raw".into()),
             ("outer".into(), "Raw".into()),
             // compute(): packed = pack_outer() result.
             ("packed".into(), "Raw".into()),
-            // unpack(c): c (param), s, marker, sub, addr, sub_s, inner_val, combined.
+            // unpack(c): c (param), s, marker, sub_s, present, absent,
+            // owner, inner_val, combined.
             ("c".into(), "Raw".into()),
             ("s".into(), "Raw".into()),
             ("marker".into(), "Int".into()),
-            ("sub".into(), "Raw".into()),
-            ("addr".into(), "Int".into()),
             ("sub_s".into(), "Raw".into()),
+            ("present".into(), "Variant".into()),
+            ("absent".into(), "Variant".into()),
+            ("owner".into(), "Struct".into()),
             ("inner_val".into(), "Int".into()),
             ("combined".into(), "Int".into()),
             // compute(): decoded = unpack(packed) result.
@@ -2193,9 +2201,9 @@ fn test_builder_refs_test_via_ct_print_full() {
     );
 
     // Pin the exact Raw `r` strings for the ref-bearing values so a
-    // regression in the ref-queue serialisation surfaces immediately.
-    // These are the key M10 invariants that distinguish this fixture
-    // from cell_ops_test (which produced bare `Cell([...])` strings).
+    // regression in the ref serialisation surfaces immediately.  These
+    // are what distinguish this fixture from cell_ops_test (which
+    // produced bare `Cell([...])` strings).
     let raw_by_name = |name: &str, expected_r: &str| {
         let entry = events
             .iter()
@@ -2209,51 +2217,47 @@ fn test_builder_refs_test_via_ct_print_full() {
             "Raw.r for `{name}`"
         );
     };
+    let outer = "Cell([200, addr(0, 48879)]) refs=[Cell([101]), Cell([101]), null]";
     raw_by_name("inner", "Cell([101])");
     raw_by_name("ob2", "Builder([200]) refs=[Cell([101])]");
-    raw_by_name("ob3", "Builder([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("outer", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("packed", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("c", "Cell([200, 51966]) refs=[Cell([101])]");
-    raw_by_name("sub", "Cell([101])");
+    raw_by_name("ob3", "Builder([200]) refs=[Cell([101]), Cell([101])]");
+    raw_by_name(
+        "ob4",
+        "Builder([200]) refs=[Cell([101]), Cell([101]), null]",
+    );
+    raw_by_name(
+        "ob5",
+        "Builder([200, addr(0, 48879)]) refs=[Cell([101]), Cell([101]), null]",
+    );
+    raw_by_name("outer", outer);
+    raw_by_name("packed", outer);
+    raw_by_name("c", outer);
+    raw_by_name("sub_s", "Slice([101]) @0/r0");
 
-    // Spot-check the int payloads recovered from `loadInt` /
-    // `loadAddress`.  Cursor walk inside `unpack`:
-    //   loadInt(32) -> marker = 200
-    //   loadRef()    -> sub = Cell([101])  (cursor unchanged)
-    //   loadAddress() -> addr = 51966
-    let marker_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "marker")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(marker_vals, vec![200]);
-
-    let addr_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "addr")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(addr_vals, vec![51966]);
-
-    let inner_vals: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
-        .filter(|v| v["varname"] == "inner_val")
-        .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
-        .collect();
-    assert_eq!(inner_vals, vec![101]);
+    // Spot-check the int payloads recovered from `loadInt`.  Cursor
+    // walk inside `unpack`:
+    //   loadInt(32)              -> marker = 200
+    //   loadRef().beginParse()   -> sub_s = Slice([101])
+    //   loadMaybeRef() x2        -> present = Cell([101]), absent = null
+    //   loadAddress()            -> owner = (0, 48879)
+    let ints_of = |name: &str| -> Vec<i64> {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "step")
+            .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+            .filter(|v| v["varname"] == name)
+            .map(|v| v["value"]["i"].as_i64().expect("Int.i"))
+            .collect()
+    };
+    assert_eq!(ints_of("marker"), vec![200]);
+    assert_eq!(ints_of("inner_val"), vec![101]);
+    assert_eq!(ints_of("combined"), vec![301]);
 
     // Returns:
-    //   pack_inner -> Cell([101])      (Raw)
-    //   pack_outer -> Cell([200,51966]) refs=[Cell([101])]  (Raw)
-    //   unpack     -> 52267  (200 + 101 + 51966)
-    //   compute    -> 52267
+    //   pack_inner -> Cell([101])  (Raw)
+    //   pack_outer -> the outer cell  (Raw)
+    //   unpack     -> 301  (200 + 101)
+    //   compute    -> 301
     let returns = program_call_exits(&doc);
     assert_eq!(returns.len(), 4);
     assert_eq!(returns[0]["return_value"]["kind"].as_str(), Some("Raw"));
@@ -2262,14 +2266,11 @@ fn test_builder_refs_test_via_ct_print_full() {
         Some("Cell([101])")
     );
     assert_eq!(returns[1]["return_value"]["kind"].as_str(), Some("Raw"));
-    assert_eq!(
-        returns[1]["return_value"]["r"].as_str(),
-        Some("Cell([200, 51966]) refs=[Cell([101])]")
-    );
+    assert_eq!(returns[1]["return_value"]["r"].as_str(), Some(outer));
     assert_eq!(returns[2]["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(returns[2]["return_value"]["i"].as_i64(), Some(52267));
+    assert_eq!(returns[2]["return_value"]["i"].as_i64(), Some(301));
     assert_eq!(returns[3]["return_value"]["kind"].as_str(), Some("Int"));
-    assert_eq!(returns[3]["return_value"]["i"].as_i64(), Some(52267));
+    assert_eq!(returns[3]["return_value"]["i"].as_i64(), Some(301));
 }
 
 // --- multiline_struct_test.tolk --------------------------------------------
@@ -5783,6 +5784,131 @@ fn test_arg_passing_test_formals_bound() {
             "{function}: formals at the param-intro step"
         );
     }
+}
+
+/// Builder, Cell and Slice values carry their refs and typed items,
+/// not an int summary.  `pack_outer` stores an int, a ref, a present
+/// and an absent maybe-ref and an address; each stage of the builder
+/// shows exactly what has been stored so far, the finished cell
+/// carries all of it into `unpack`, and each loader there reads back
+/// the kind that was stored: `loadRef().beginParse()` a slice of the
+/// sub-cell, `loadMaybeRef()` the cell and then `null`,
+/// `loadAddress()` the address.
+///
+/// TVM builders, cells and slices are recorded as `Raw` values typed
+/// `TolkBuilder` / `TolkCell` / `TolkSlice`: the trace format's own
+/// `Cell` value is a place indirection, and it has no slice value.
+#[test]
+fn test_builder_refs_test_cell_slice_payloads() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_builder_refs_test_cell_slice_payloads",
+        "builder_refs_test.tolk",
+    ) else {
+        return;
+    };
+
+    // Every value bound to `name`, in step order, with type names.
+    let bound = |name: &str| -> Vec<serde_json::Value> {
+        events_of_kind(&doc, "step")
+            .into_iter()
+            .filter_map(|s| step_var(s, name))
+            .map(|v| named_types(&doc, v))
+            .collect()
+    };
+    let raw = |ty: &str, r: &str| serde_json::json!({"kind": "Raw", "r": r, "type": ty});
+    let refs = "refs=[Cell([101]), Cell([101]), null]";
+    let outer = format!("Cell([200, addr(0, 48879)]) {refs}");
+
+    // The builder at each stage of pack_outer.
+    let stages = [
+        ("ob1", "Builder([200])".to_string()),
+        ("ob2", "Builder([200]) refs=[Cell([101])]".to_string()),
+        (
+            "ob3",
+            "Builder([200]) refs=[Cell([101]), Cell([101])]".to_string(),
+        ),
+        ("ob4", format!("Builder([200]) {refs}")),
+        ("ob5", format!("Builder([200, addr(0, 48879)]) {refs}")),
+    ];
+    for (name, r) in &stages {
+        assert_eq!(bound(name), vec![raw("TolkBuilder", r)], "{name}");
+    }
+
+    // The finished cell, as pack_outer returns it and unpack receives it.
+    for name in ["outer", "packed", "c"] {
+        assert_eq!(bound(name), vec![raw("TolkCell", &outer)], "{name}");
+    }
+    let pack_outer = call_entries_of(&doc, "pack_outer");
+    assert_eq!(pack_outer.len(), 1, "one pack_outer call");
+    assert_eq!(
+        named_types(&doc, &call_exit_of(&doc, pack_outer[0])["return_value"]),
+        raw("TolkCell", &outer),
+        "pack_outer return"
+    );
+    let unpack = call_entries_of(&doc, "unpack");
+    assert_eq!(unpack.len(), 1, "one unpack call");
+    assert_eq!(
+        named_types(&doc, &unpack[0]["args"][0]["value"]),
+        raw("TolkCell", &outer),
+        "unpack(c) actual"
+    );
+
+    // The loaders read back what was stored, by kind.
+    assert_eq!(
+        bound("s"),
+        vec![raw(
+            "TolkSlice",
+            &format!("Slice([200, addr(0, 48879)]) {refs} @0/r0")
+        )],
+        "c.beginParse()"
+    );
+    assert_eq!(
+        bound("sub_s"),
+        vec![raw("TolkSlice", "Slice([101]) @0/r0")],
+        "s.loadRef().beginParse()"
+    );
+    let maybe_cell = |discriminator: &str, contents: serde_json::Value| {
+        serde_json::json!({
+            "kind": "Variant",
+            "discriminator": discriminator,
+            "contents": contents,
+            "type": "cell?",
+        })
+    };
+    let sub = raw("TolkCell", "Cell([101])");
+    let null = serde_json::json!({"kind": "None", "type": "null"});
+    assert_eq!(bound("maybe_inner"), vec![maybe_cell("cell", sub.clone())]);
+    assert_eq!(bound("nothing"), vec![maybe_cell("null", null.clone())]);
+    assert_eq!(
+        bound("present"),
+        vec![maybe_cell("cell", sub)],
+        "s.loadMaybeRef() on the stored cell"
+    );
+    assert_eq!(
+        bound("absent"),
+        vec![maybe_cell("null", null)],
+        "s.loadMaybeRef() on the absent ref"
+    );
+    let address = serde_json::json!({
+        "kind": "Struct",
+        "field_values": [
+            {"kind": "Int", "i": 0, "type": "int"},
+            {"kind": "Int", "i": 48879, "type": "int"},
+        ],
+        "type": "TolkAddress",
+    });
+    assert_eq!(bound("me"), vec![address.clone()], "myAddress()");
+    assert_eq!(bound("owner"), vec![address], "s.loadAddress()");
+
+    let ints = |name: &str| -> Vec<i64> {
+        bound(name)
+            .iter()
+            .map(|v| v["i"].as_i64().expect("Int.i"))
+            .collect()
+    };
+    assert_eq!(ints("marker"), vec![200], "s.loadInt(32)");
+    assert_eq!(ints("inner_val"), vec![101], "sub_s.loadInt(32)");
+    assert_eq!(ints("combined"), vec![301]);
 }
 
 // ===========================================================================
