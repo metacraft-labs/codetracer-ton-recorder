@@ -55,20 +55,47 @@ impl CompiledTolk {
 /// The directory holding the Node helpers.
 ///
 /// `CODETRACER_TON_RECORDER_JS_DIR` wins; otherwise `share/codetracer-ton-recorder/js`
-/// next to an installed binary, then the source tree's `js/`.
-pub fn js_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(ENV_JS_DIR).filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+/// next to an installed binary. A debug build (the tests, `cargo run`) then
+/// falls back to the source tree's `js/`; a release build does not, since
+/// the tree it was built from is not where it runs, and says where it looked.
+pub fn js_dir() -> Result<PathBuf> {
+    let build_tree =
+        cfg!(debug_assertions).then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("js"));
+    locate_js_dir(
+        std::env::var_os(ENV_JS_DIR),
+        std::env::current_exe().ok(),
+        build_tree,
+    )
+}
+
+fn locate_js_dir(
+    from_env: Option<std::ffi::OsString>,
+    exe: Option<PathBuf>,
+    build_tree: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(dir) = from_env.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(prefix) = exe.parent().and_then(Path::parent) {
-            let installed = prefix.join("share/codetracer-ton-recorder/js");
-            if installed.join("node_modules").is_dir() {
-                return installed;
-            }
-        }
+    let installed = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/codetracer-ton-recorder/js"));
+    if let Some(dir) = installed
+        .as_ref()
+        .filter(|d| d.join("node_modules").is_dir())
+    {
+        return Ok(dir.clone());
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("js")
+    build_tree.ok_or_else(|| {
+        eyre!(
+            "the recorder's JavaScript helpers (the Tolk compiler and the node's emulator) \
+             are not installed: {} has no node_modules; install them there or set {ENV_JS_DIR}",
+            installed
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "share/codetracer-ton-recorder/js".into())
+        )
+    })
 }
 
 fn node() -> PathBuf {
@@ -82,7 +109,7 @@ fn node() -> PathBuf {
 /// stdout. A missing Node, a missing `node_modules` or a helper that exits
 /// non-zero without a JSON answer is an error naming the fix.
 pub(crate) fn run_helper(script: &str, args: &[&std::ffi::OsStr], stdin: &[u8]) -> Result<Vec<u8>> {
-    let dir = js_dir();
+    let dir = js_dir()?;
     if !dir.join("node_modules").is_dir() {
         return Err(eyre!(
             "the Tolk toolchain is not installed: {} has no node_modules; run \
@@ -162,4 +189,45 @@ pub fn compile(entry: &Path) -> Result<CompiledTolk> {
         debug,
         abi: doc["abiJson"].clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the source tree to fall back to (a release build), a missing
+    /// installation is an error that names where the helpers belong.
+    #[test]
+    fn a_release_build_without_installed_helpers_names_where_they_belong() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("bin/codetracer-ton-recorder");
+        let err = locate_js_dir(None, Some(exe), None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(
+                &tmp.path()
+                    .join("share/codetracer-ton-recorder/js")
+                    .display()
+                    .to_string()
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains(ENV_JS_DIR), "{msg}");
+
+        // Installed next to the binary, they are found there.
+        let installed = tmp.path().join("share/codetracer-ton-recorder/js");
+        std::fs::create_dir_all(installed.join("node_modules")).unwrap();
+        let exe = tmp.path().join("bin/codetracer-ton-recorder");
+        assert_eq!(locate_js_dir(None, Some(exe), None).unwrap(), installed);
+
+        // The environment variable wins, and a debug build may use its tree.
+        assert_eq!(
+            locate_js_dir(Some("/x".into()), None, None).unwrap(),
+            PathBuf::from("/x")
+        );
+        assert_eq!(
+            locate_js_dir(None, None, Some(PathBuf::from("/tree/js"))).unwrap(),
+            PathBuf::from("/tree/js")
+        );
+    }
 }
