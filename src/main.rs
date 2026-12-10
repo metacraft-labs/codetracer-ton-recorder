@@ -1,13 +1,15 @@
 //! CLI entry point for the CodeTracer Tolk/TON recorder.
 //!
-//! Supports the `record`, `trace-sandbox`, and `replay` subcommands.
-//! Each takes a Tolk source / sandbox log / on-chain transaction,
-//! produces a CodeTracer trace, and writes it to `--out-dir`.
+//! Supports the `record`, `check`, `trace-sandbox`, and `replay`
+//! subcommands. `record`, `trace-sandbox` and `replay` each take a Tolk
+//! source / sandbox log / on-chain transaction, produce a CodeTracer trace,
+//! and write it to `--out-dir`; `check` runs the differential oracle.
 //!
 //! # Usage
 //!
 //! ```text
-//! codetracer-ton-recorder record <tolk-file> --out-dir <output-dir>
+//! codetracer-ton-recorder record <tolk-file> [--arg N]... --out-dir <output-dir>
+//! codetracer-ton-recorder check <tolk-file> [--arg N]...
 //! codetracer-ton-recorder trace-sandbox --vm-log <log> --out-dir <output-dir>
 //! codetracer-ton-recorder replay --tx-hash <hash> --address <addr> --out-dir <output-dir>
 //! ```

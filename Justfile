@@ -15,10 +15,16 @@ build-release:
 build-decoder:
   cd ../codetracer-trace-format-nim && nimble buildCtPrint
 
+# Install the pinned JavaScript helpers the recorder runs through Node: the Tolk
+# compiler (@ton/tolk-js) and, for the oracle, the TON node's emulator
+# (@ton/sandbox). The recorder fails, naming this command, when they are absent.
+js-deps:
+  npm ci --prefix js --omit=peer
+
 # The ct-print-backed tests skip, and a skipped test passes, when ct-print is
 # missing. `test` builds it first and forbids the skip (tests/common/mod.rs), so
 # the shared recorder CI and a local `just test` both assert on the decoded trace.
-test: build-decoder
+test: build-decoder js-deps
   CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
   bash tests/verify-rust-floor-matches-dependencies.sh
@@ -66,6 +72,7 @@ prepare-ci:
     cd "${GITHUB_WORKSPACE}/../codetracer-trace-format-nim"
     nimble install -y stew results
   )
+  npm ci --prefix js --omit=peer
 
 # --- M13: Packaging UX Standardization ---
 # These recipes implement Repo-Requirements.md §2.5. The OS-packaged

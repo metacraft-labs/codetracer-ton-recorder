@@ -53,6 +53,10 @@
             # when a tool is missing, so the shell provides both.
             pkgs.python3
             pkgs.ruby
+            # The recorder compiles Tolk with @ton/tolk-js and runs the
+            # oracle on @ton/sandbox's node emulator, both under Node
+            # (`just js-deps` installs them from js/package-lock.json).
+            pkgs.nodejs_22
           ];
 
           # `cargo <subcommand>` looks for `cargo-<subcommand>` in
