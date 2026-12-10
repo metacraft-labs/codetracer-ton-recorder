@@ -17,16 +17,17 @@
 //     `<T>` is stripped at registration so monomorphised call sites
 //     find it),
 //   * `Box<T>` registers as `Box` for the same reason,
-//   * each monomorphised instantiation surfaces with matching scalar
-//     ValueRecord shapes on both formals (i.e. `max<int>` returns an
-//     Int — NOT erased to a single T placeholder).
+//   * each monomorphised instantiation surfaces with the value kind
+//     of its type argument on both formals, the `T`-typed local and
+//     the return value: `max<int>` works on `int`s, `max<coin>` on
+//     `coin`s — NOT erased to a single T placeholder.
 
 struct Box<T> {
-    value: int;
+    value: T;
 }
 
 fun max<T>(a: T, b: T): T {
-    var winner: int = a;
+    var winner: T = a;
     if (b > a) {
         winner = b;
     }
@@ -40,6 +41,7 @@ fun take_box(box: Box<int>): int {
 fun compute(): int {
     var x: int = max<int>(3, 5);
     var y: int = max<int>(50, 50);
+    var fee: coin = max<coin>(120, 300);
     var b: Box<int> = Box<int> { value: 7 };
     var z: int = take_box(b);
     var total: int = x + y + z;

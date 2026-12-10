@@ -37,6 +37,10 @@ struct FunctionDef {
     return_type: Option<String>,
     /// Parameter list: (name, type_name) pairs.
     params: Vec<(String, String)>,
+    /// Generic type parameters (`fun max<T>(...)` → `["T"]`).  A call
+    /// site's explicit type arguments (`max<coin>(...)`) substitute for
+    /// them; see `evaluate_function`.
+    type_params: Vec<String>,
     /// Body statements.
     body: Vec<Statement>,
     /// 1-based line number where the function definition starts.
@@ -395,6 +399,11 @@ pub struct TolkTracer {
     /// body's first step; whatever the body never steps through is
     /// dropped when the arm ends.
     pending_arm_bindings: Vec<(String, Value)>,
+    /// Type-parameter substitutions of the frames being evaluated,
+    /// innermost last: a generic callee called as `max<coin>(...)` runs
+    /// with `T -> coin`, so its typed locals (`var winner: T = a;`)
+    /// resolve `T` to the instantiated type.
+    type_substs: Vec<HashMap<String, String>>,
 }
 
 impl TolkTracer {
@@ -448,6 +457,7 @@ impl TolkTracer {
             variant_constructors: variant_ctors,
             source_text: Some(source_code.to_string()),
             pending_arm_bindings: Vec::new(),
+            type_substs: Vec::new(),
         };
 
         // -- 3. Initialise output files --
@@ -589,7 +599,7 @@ impl TolkTracer {
         // its body runs at depth 0 — see the comment in the original
         // arm for the navigation rationale.
         if let Some(main_fn) = func_map.get("main") {
-            self.evaluate_function(source_path, main_fn, &func_map, &mut env, true, &[])?;
+            self.evaluate_function(source_path, main_fn, &func_map, &mut env, true, &[], &[])?;
             return Ok(());
         }
 
@@ -657,7 +667,15 @@ impl TolkTracer {
                     .iter()
                     .map(|(_, ty)| synthesize_entry_arg(ty, op))
                     .collect();
-                self.evaluate_function(source_path, entry_fn, &func_map, &mut env, false, &args)?;
+                self.evaluate_function(
+                    source_path,
+                    entry_fn,
+                    &func_map,
+                    &mut env,
+                    false,
+                    &args,
+                    &[],
+                )?;
             }
         }
 
@@ -885,6 +903,15 @@ impl TolkTracer {
     /// are ignored; missing args leave the corresponding param unbound
     /// (the body falls through any reference to that name as an
     /// unknown identifier rather than panicking).
+    ///
+    /// `type_args` are the call site's explicit type arguments
+    /// (`max<coin>(...)` → `["coin"]`).  They substitute for the
+    /// callee's type parameters, so a generic function runs
+    /// monomorphised: each actual is lifted to its formal's declared
+    /// (substituted) type the same way a typed `var` binding lifts its
+    /// value (`lift_to_declared_type`), and the body's typed locals
+    /// resolve `T` to the instantiated type.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_function(
         &mut self,
         _caller_source_path: &Path,
@@ -893,6 +920,7 @@ impl TolkTracer {
         _parent_env: &mut HashMap<String, Value>,
         is_entry_point: bool,
         args: &[Value],
+        type_args: &[String],
     ) -> Result<Option<Value>> {
         // Per-function source path: cross-file fixtures
         // (`import "helpers.tolk";`) tag each `FunctionDef` with the
@@ -902,6 +930,21 @@ impl TolkTracer {
         // file's path regardless of where the function actually
         // lived; see `imports_test.tolk` for the canonical fixture.
         let source_path: &Path = func.source_path.as_path();
+        let type_subst: HashMap<String, String> = func
+            .type_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+        let args: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| match func.params.get(idx) {
+                Some((_, ty)) => lift_to_declared_type(type_subst.get(ty).unwrap_or(ty), v.clone()),
+                None => v.clone(),
+            })
+            .collect();
+        let args = args.as_slice();
         // Register function metadata (for function list / calltrace).
         let fn_id = TraceWriter::ensure_function_id(
             &mut *self.writer,
@@ -950,8 +993,10 @@ impl TolkTracer {
         // only meaningful for the linear var-binding stream.
         let mut sym_stack = StackTracker::new();
 
-        let exit =
-            self.execute_block(source_path, &func.body, func_map, &mut env, &mut sym_stack)?;
+        self.type_substs.push(type_subst);
+        let exit = self.execute_block(source_path, &func.body, func_map, &mut env, &mut sym_stack);
+        self.type_substs.pop();
+        let exit = exit?;
         let return_value = match exit {
             BlockExit::Returned(v) => v,
             _ => None,
@@ -1042,6 +1087,7 @@ impl TolkTracer {
                         &mut dummy_env,
                         false,
                         &arg_vals,
+                        &call_type_args(expr_str),
                     )?;
                     // Only Int return values feed back into the TVM
                     // arithmetic pipeline; structured returns surface
@@ -1235,6 +1281,7 @@ impl TolkTracer {
                         &mut dummy_env,
                         false,
                         &arg_vals,
+                        &call_type_args(expr),
                     )?;
                     return Ok(result);
                 }
@@ -1302,13 +1349,20 @@ impl TolkTracer {
                     // sender_slice.loadAddress();` just declares the
                     // intended domain type and the recorder honours it
                     // here.  See `address_coins_test.tolk`.
-                    let val = match (type_name.as_deref(), &raw_val) {
-                        (Some("address"), Value::Int(i)) => Value::Address {
-                            workchain: 0,
-                            hash: *i,
-                        },
-                        (Some("coin"), Value::Int(i)) => Value::Coin(*i),
-                        _ => raw_val,
+                    //
+                    // A generic function's locals may be declared with
+                    // its type parameter (`var winner: T = a;`); the
+                    // frame's substitution resolves `T` first.
+                    let declared: Option<String> = type_name.as_deref().map(|t| {
+                        self.type_substs
+                            .last()
+                            .and_then(|subst| subst.get(t))
+                            .cloned()
+                            .unwrap_or_else(|| t.to_string())
+                    });
+                    let val = match declared.as_deref() {
+                        Some(t) => lift_to_declared_type(t, raw_val),
+                        None => raw_val,
                     };
                     if let Some(int_val) = val.as_i64() {
                         let int_env = value_env_to_i64_map(env);
@@ -1319,7 +1373,7 @@ impl TolkTracer {
 
                     let value = match &val {
                         Value::Int(i) => {
-                            let type_id = type_name
+                            let type_id = declared
                                 .as_deref()
                                 .and_then(|n| self.type_ids.get(n).copied())
                                 .unwrap_or_else(|| self.type_ids.get("int").copied().unwrap());
@@ -1944,6 +1998,7 @@ impl TolkTracer {
                                     &mut dummy_env,
                                     false,
                                     &arg_vals,
+                                    &[],
                                 )?;
                                 return Ok(result);
                             }
@@ -2283,6 +2338,7 @@ fn parse_functions(source: &str, source_path: &Path) -> Vec<FunctionDef> {
         // for the semantics.
         let name_end = after_keyword.find('(').unwrap_or(after_keyword.len());
         let bare_name = strip_generic_args(after_keyword[..name_end].trim()).to_string();
+        let type_params = generic_args(&after_keyword[..name_end]);
         let name = match &receiver_type {
             Some(t) => format!("{t}.{bare_name}"),
             None => bare_name,
@@ -2336,6 +2392,7 @@ fn parse_functions(source: &str, source_path: &Path) -> Vec<FunctionDef> {
                 name,
                 return_type,
                 params,
+                type_params,
                 body,
                 line: line_num,
                 method_id: pending_method_id.take(),
@@ -2846,6 +2903,23 @@ fn parse_receiver_prefix(rest: &str) -> (Option<String>, &str) {
     (Some(type_name), after)
 }
 
+/// Lift a plain `Int` to the Tolk domain type a binding declares:
+/// `coin` → `Value::Coin`, `address` → `Value::Address` (workchain 0,
+/// the int as the hash).  Every other declared type, and every value
+/// that is not a plain `Int`, passes through unchanged.  Applied to
+/// typed `var` bindings and to call actuals against their formal's
+/// declared type.
+fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
+    match (type_name, value) {
+        ("address", Value::Int(i)) => Value::Address {
+            workchain: 0,
+            hash: i,
+        },
+        ("coin", Value::Int(i)) => Value::Coin(i),
+        (_, value) => value,
+    }
+}
+
 /// Synthesise a representative actual for a contract entry-point
 /// formal parameter, honouring the declared TVM type so the body's
 /// downstream operations (`loadAddress()`, `myBalance + msgValue`,
@@ -3208,6 +3282,41 @@ fn parse_function_call(expr: &str) -> Option<String> {
     None
 }
 
+/// The position of the `(` that opens the argument list of a call
+/// expression ending in `)`: walk from the right counting parens; the
+/// `(` that brings the depth back to zero is the splitter.  `None`
+/// when `expr` does not end in a balanced `(...)`.
+fn call_open_paren(expr: &str) -> Option<usize> {
+    if !expr.ends_with(')') {
+        return None;
+    }
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The explicit type arguments of a call (`max<coin>(120, 300)` →
+/// `["coin"]`); empty for a call without them.
+fn call_type_args(expr: &str) -> Vec<String> {
+    let expr = expr.trim();
+    match call_open_paren(expr) {
+        Some(open) => generic_args(&expr[..open]),
+        None => Vec::new(),
+    }
+}
+
 /// Parse a top-level call shape `<ident>(<args>)` into the function
 /// name plus a `Vec<String>` of trimmed argument expressions.  Returns
 /// `None` for non-call expressions, or when the identifier portion
@@ -3216,29 +3325,7 @@ fn parse_function_call(expr: &str) -> Option<String> {
 /// `a + b`).
 fn parse_call_with_args(expr: &str) -> Option<(&str, Vec<String>)> {
     let expr = expr.trim();
-    if !expr.ends_with(')') {
-        return None;
-    }
-    // Find the position of the matching `(` by walking from the right
-    // and counting parens.  The first `(` we encounter at depth 1 (we
-    // start at depth 0 for the trailing `)`) is the splitter.
-    let bytes = expr.as_bytes();
-    let mut depth = 0i32;
-    let mut open_pos: Option<usize> = None;
-    for i in (0..bytes.len()).rev() {
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    open_pos = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let open = open_pos?;
+    let open = call_open_paren(expr)?;
     let raw_name = expr[..open].trim();
     if raw_name.is_empty() {
         return None;
@@ -3433,6 +3520,41 @@ fn strip_generic_args(s: &str) -> &str {
         Some(p) => trimmed[..p].trim_end(),
         None => trimmed,
     }
+}
+
+/// The arguments of the trailing `<...>` group that `strip_generic_args`
+/// removes, split on top-level commas: `max<T>` → `["T"]`, `Map<K, V>`
+/// → `["K", "V"]`, `Vec<Box<int>>` → `["Box<int>"]`.  Empty when the
+/// token has no such group.
+fn generic_args(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    let bare = strip_generic_args(trimmed);
+    let Some(inner) = trimmed[bare.len()..]
+        .trim_start()
+        .strip_prefix('<')
+        .and_then(|r| r.strip_suffix('>'))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = inner[start..].trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
+    }
+    out
 }
 
 /// Find a top-level `.` separator between a left-hand expression and a
@@ -3710,6 +3832,22 @@ fun main(): int {
             }
             _ => panic!("expected Return"),
         }
+    }
+
+    #[test]
+    fn test_generic_args_and_call_type_args() {
+        assert_eq!(generic_args("max<T>"), vec!["T"]);
+        assert_eq!(generic_args("Map<K, V>"), vec!["K", "V"]);
+        assert_eq!(generic_args("Vec<Box<int>>"), vec!["Box<int>"]);
+        assert_eq!(
+            generic_args("Pair<(int, int), coin>"),
+            vec!["(int, int)", "coin"]
+        );
+        assert!(generic_args("compute").is_empty());
+        assert_eq!(call_type_args("max<coin>(120, f(1))"), vec!["coin"]);
+        assert_eq!(call_type_args(" max<int>(3, 5) "), vec!["int"]);
+        assert!(call_type_args("compute()").is_empty());
+        assert!(call_type_args("a < b").is_empty());
     }
 
     /// Every guard spelling parses to a `GatedThrow` that keeps the
