@@ -859,8 +859,6 @@ fixture_tests! {
     test_variant_constructors_test_via_ct_print_full => "variant_constructors_test.tolk",
 }
 
-/// Loops: each loop variable's trail, iteration by iteration, as derived
-/// from the source.
 /// Restored from the Tolk M9 suite: storage writes and reads surface as
 /// `Write` / `Read` io events tagged `TonSetData` / `TonGetData`, and the
 /// value read back reaches the `loaded` variable. Here they come from the
@@ -987,6 +985,8 @@ fn test_tuples_structs_test_value_kinds_present() {
     assert_eq!(returns, vec![8, 39, 34, 81]);
 }
 
+/// Restored from the Tolk M9 suite, as a pin plus loops: each loop
+/// variable's trail, iteration by iteration, as derived from the source.
 #[test]
 fn test_control_flow_test_loops_and_branches_executed() {
     for doc in check_file(
