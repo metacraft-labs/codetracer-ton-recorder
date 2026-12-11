@@ -4,9 +4,17 @@
 //! named operands, the top two slots, a single entry.  These tests pin the
 //! rest of the documented contract: every operator's infix symbol, the
 //! "positions count from the top" rule on stacks deeper than two, the
-//! out-of-range no-op for `SWAP`/`DUP`, shadowing in `lookup`, and the way
-//! `track_expr` splits an expression (left-associative, parenthesis-aware,
-//! `+`/`-` binding looser than `*`/`/`/`%`).
+//! out-of-range no-op for `SWAP`/`DUP`, shadowing in `lookup`, which
+//! expressions `track_expr` leaves anonymous, and where it splits an
+//! expression.  It splits outside parentheses, at the rightmost occurrence
+//! of the first operator it finds, trying `+`, `-`, `*`, `/`, `%` in that
+//! order.  So `+`/`-` bind looser than `*`/`/`/`%`, and a chain of one
+//! operator splits left-associatively, but a chain that mixes operators of
+//! one precedence level does not.
+//!
+//! The recorder calls `track_expr` for every `var` binding with an integer
+//! value and discards the result, so none of this reaches a recorded trace:
+//! these tests are the only ones that observe it.
 
 use std::collections::HashMap;
 
@@ -192,6 +200,15 @@ fn track_expr_ignores_surrounding_whitespace() {
 }
 
 #[test]
+fn track_expr_never_names_a_boolean_literal() {
+    // `true` and `false` are recognised before the variable lookup, so they
+    // stay anonymous even when `known_vars` has an entry of that name.
+    let vars = known(&[("true", 1), ("false", 0)]);
+    assert_eq!(derived_name("true", &vars, -1), None);
+    assert_eq!(derived_name("false", &vars, 0), None);
+}
+
+#[test]
 fn track_expr_names_each_binary_operator() {
     let vars = known(&[("a", 7), ("b", 3)]);
     assert_eq!(derived_name("a - b", &vars, 4).as_deref(), Some("a - b"));
@@ -199,19 +216,77 @@ fn track_expr_names_each_binary_operator() {
     assert_eq!(derived_name("a % b", &vars, 1).as_deref(), Some("a % b"));
 }
 
+// The split tests below read the split point off the derived name.  The
+// operand that is not a known variable has no name, and an operand that is
+// neither a known variable nor an integer literal resolves to 0, so the
+// derived name spells it `0`.
+
+/// Assert the name `track_expr` derives for each `(expression, result,
+/// name)` case.
+fn assert_derived_names(vars: &HashMap<String, i64>, cases: &[(&str, i64, &str)]) {
+    for &(expr, result, expected) in cases {
+        assert_eq!(
+            derived_name(expr, vars, result).as_deref(),
+            Some(expected),
+            "{expr}"
+        );
+    }
+}
+
 #[test]
-fn track_expr_splits_a_chain_at_its_last_operator() {
-    // Left-associative: `a - b - c` is `(a - b) - c`, so `c` is the right
-    // operand of the outermost operation.
+fn track_expr_splits_a_single_operator_chain_at_its_last_occurrence() {
+    // `a - b - c` splits as `(a - b) - c`.
     let vars = known(&[("a", 9), ("b", 3), ("c", 1)]);
-    let name = derived_name("a - b - c", &vars, 5).expect("named result");
-    assert!(name.ends_with(" - c"), "got {name:?}");
+    assert_derived_names(
+        &vars,
+        &[
+            ("a - b - c", 5, "0 - c"),
+            ("a + b + c", 13, "0 + c"),
+            ("a * b * c", 27, "0 * c"),
+            ("a / b / c", 3, "0 / c"),
+        ],
+    );
+}
 
-    let name = derived_name("a - b + c", &vars, 7).expect("named result");
-    assert!(name.ends_with(" + c"), "got {name:?}");
+#[test]
+fn track_expr_tries_plus_before_minus() {
+    // Every `+` is tried before any `-`, whatever their positions.
+    // `a - b + c` splits at its last operator only because that one is
+    // `+`; `a + b - c` splits as `a + (b - c)`, not `(a + b) - c`.
+    let vars = known(&[("a", 9), ("b", 3), ("c", 2)]);
+    assert_derived_names(
+        &vars,
+        &[("a - b + c", 8, "0 + c"), ("a + b - c", 10, "a + 0")],
+    );
+}
 
-    let name = derived_name("a * b * c", &vars, 27).expect("named result");
-    assert!(name.ends_with(" * c"), "got {name:?}");
+#[test]
+fn track_expr_tries_times_then_divide_then_mod() {
+    // Likewise `*` before `/` before `%`: `a * b / c` splits as
+    // `a * (b / c)` and `a / b % c` as `a / (b % c)`, which under integer
+    // division differ from `(a * b) / c` and `(a / b) % c`.
+    let vars = known(&[("a", 9), ("b", 3), ("c", 2)]);
+    assert_derived_names(
+        &vars,
+        &[
+            ("a * b / c", 13, "a * 0"),
+            ("a / b % c", 1, "a / 0"),
+            ("a % b * c", 0, "0 * c"),
+        ],
+    );
+}
+
+#[test]
+fn track_expr_splits_at_plus_or_minus_before_any_tighter_operator() {
+    let vars = known(&[("a", 9), ("b", 3), ("c", 2)]);
+    assert_derived_names(
+        &vars,
+        &[
+            ("a + b * c", 15, "a + 0"),
+            ("a * b - c", 25, "0 - c"),
+            ("a % b + c", 2, "0 + c"),
+        ],
+    );
 }
 
 #[test]

@@ -4,6 +4,10 @@
 //! line.  These cover offsets inside a line, the newline byte itself,
 //! multi-byte UTF-8 text (offsets are byte offsets, not character
 //! indices) and the verbatim `source_code()` accessor.
+//!
+//! The recorder builds a `SourceMap` of the entry file and drops it
+//! unused, so no recorded trace depends on this mapping: these tests are
+//! the only ones that observe it.
 
 use std::path::Path;
 
