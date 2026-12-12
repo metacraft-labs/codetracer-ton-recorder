@@ -234,23 +234,30 @@ pub fn track_expr(
 
 /// Try to split a simple binary expression like "a + b" or "sum_val * 2".
 fn split_binary_expr(expr: &str) -> Option<(&str, ArithOp, &str)> {
-    // Scan right-to-left for +/- first (lower precedence).
-    for (op_char, op) in &[('+', ArithOp::Add), ('-', ArithOp::Sub)] {
-        let mut depth = 0i32;
-        let chars: Vec<char> = expr.chars().collect();
-        for i in (1..chars.len()).rev() {
-            match chars[i] {
-                ')' => depth += 1,
-                '(' => depth -= 1,
-                c if c == *op_char && depth == 0 => {
-                    let left = &expr[..i];
-                    let right = &expr[i + 1..];
-                    if !left.trim().is_empty() && !right.trim().is_empty() {
-                        return Some((left.trim(), *op, right.trim()));
-                    }
+    // Scan right-to-left for +/- first (lower precedence). They share one
+    // level, so the last of either splits: `a + b - c` is `(a + b) - c`.
+    // One with no operand to its left (nothing, or another operator) is a
+    // sign, not a split: `x * -1` is `x * (-1)`.
+    let mut depth = 0i32;
+    let chars: Vec<char> = expr.chars().collect();
+    for i in (1..chars.len()).rev() {
+        match chars[i] {
+            ')' => depth += 1,
+            '(' => depth -= 1,
+            '+' | '-' if depth == 0 => {
+                let left = expr[..i].trim();
+                let right = expr[i + 1..].trim();
+                let is_sign = left.is_empty() || left.ends_with(['+', '-', '*', '/', '%']);
+                if !is_sign && !right.is_empty() {
+                    let op = if chars[i] == '+' {
+                        ArithOp::Add
+                    } else {
+                        ArithOp::Sub
+                    };
+                    return Some((left, op, right));
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     // Then */% (higher precedence).
