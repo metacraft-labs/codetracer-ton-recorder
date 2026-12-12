@@ -1,0 +1,2214 @@
+=== LANDING GATE LOG 2 — metacraft-labs/codetracer-ton-recorder
+lander            : cloud-land-5 (landing/batching.md § B), batch b-codetracer-ton-recorder-1
+integrator branch : claude/land-codetracer-ton-recorder-2
+base              : agents @ 46f4c32aa23d86500886a8bbe976b9b3f64adadc (tree 6c5778924c853d3daca229a0fd0b64342151ac3a)
+inputs (in order, each at its reviewed head):
+  1. claude/split-binary-expr-fix-xoyx0j @ 42b9b38ff24e81712abedbc258111ff5a8255af5
+     (covbug-ct-ton-ton-split-binary-expr-associativity-and-unary-minus; reviews:
+      review-covbug-ct-ton-ton-split-binary-expr-associativity-and-unary-minus.md,
+      1-review-covbug-ct-ton-ton-split-binary-expr-associativity-and-unary-minus.md)
+     `git merge-base --is-ancestor 42b9b38f… origin/claude/split-binary-expr-fix-xoyx0j` -> exit 0
+     `git merge --no-ff --no-edit 42b9b38f…` -> exit 0, no conflicts, merge commit 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+     merge diff vs base: M src/stack_tracker.rs, M tests/test_stack_tracker.rs (no files added or deleted)
+conflict resolutions : none (no conflicts)
+dropped inputs       : none
+batch head (merge)   : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+TESTED TREE          : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db  (= `git rev-parse 33682e5^{tree}`, recorded before this log was added)
+`git rev-parse HEAD` at gate start (gate workspace): 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+
+=== HOW THE GATE RAN
+user      : every step ran as the unprivileged user `gate` (uid 30033, created with `useradd -m gate`), never as root,
+            through `runuser -u gate -- env -i … bash -lc '<step>'` (login shell, clean environment: HOME/USER/LANG,
+            the HTTPS proxy and the system CA store only; no tokens). Workspace /home/gate/merged, owned by gate:
+            a clone of this branch detached at the merge commit, plus the CI sibling checkouts beside it.
+            Base comparison workspace: /home/gate/base (detached at the base tip, its own sibling copies).
+dev env   : CI's `dev-exec` (nix flavor) is `nix develop --profile <tmp> <override flags> --command <cmd>`; here it is
+            /opt/gate/dev-exec = `nix develop --profile $HOME/nix-profiles/<unique>/profile --no-write-lock-file
+            <git+https overrides> --command <cmd>`. The overrides rewrite each github: input in flake.lock to the SAME
+            locked rev over git+https (the session proxy refuses github: tarballs); flake.lock is never written.
+            Evaluated dev env (as gate and as root, identical): /nix/store/wps93w1c5cljwfnrz1dvd8pbw7g8f8xy-nix-shell-env
+            (rooted by root at /root/devshell/profile). Nix 2.34.6 (daemon), substituter cache.nixos.org only.
+toolchain : from the repo's flake (pinned by flake.lock): cargo/rustc 1.95.0, clippy 0.1.95, rustfmt 1.9.0,
+            nim 2.2.4, nimble 0.20.1, just 1.51.0, ruby 3.4.9, python 3.13.15, nix-instantiate 2.34.6.
+siblings  : cloned beside the checkout at the revisions repro.lock pins (what setup-dev-env clones from the lock):
+            codetracer-trace-format      2f01e602e70f69a04675293f3fa0d5bad9f196a1
+            codetracer-trace-format-nim  3e50ca3f2bf6316e8f764952a84078cf59b11023
+            nim-stew                     dc32244eb18e35c20145330a179de38d64867c49
+            nim-results                  84b23a838da9edb158c54e80590841f6b6fd3201
+other tools installed (outside the repo's dev shell): pre-commit 4.7.0 (`pip install --user`, for user gate; the repo
+            pins no pre-commit/prek version); repro 0.2.38 (reprobuild pin 7925def1228c7e617739424128fcfb6afc125a5f,
+            via CI's own setup-reprobuild/install-pin-release.sh route 0l: the pin prerelease bundle, SHA-256 verified).
+            No apt-get packages were installed.
+
+=== GATE DEFINITION (what the repository declares; every step below was run on the merged tree)
+AGENTS.md            : none in this repository (no AGENTS.md / CLAUDE.md).
+Justfile             : `build` (cargo build --locked); `lint` (cargo fmt --check; cargo clippy --locked --all-targets
+                       -- -D warnings; bash tests/verify-cli-convention-no-silent-skip.sh; bash
+                       tests/verify-rust-floor-matches-dependencies.sh; bash tests/verify-package-no-vacuous-pass.sh);
+                       `test` (build-decoder = nimble buildCtPrint in ../codetracer-trace-format-nim;
+                       CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 cargo test --locked; the two verify scripts);
+                       `prepare-ci` (CI prep); `verify-packaging-sources` (homebrew, nix, aur, scoop, chocolatey).
+                       (`test-rust`, `verify-cli-convention`, `verify-rust-floor` are marked "covered-by test".)
+pre-commit           : .pre-commit-config.yaml: check-added-large-files (--maxkb=1024, pre-commit-hooks v6.0.0) and
+                       ban-added-ct-recordings (devops-modules @6ba34072850f7348e1669a6daf8a0acb79669434). No hook
+                       declares `stages:` and no `default_install_hook_types` is set: there is no pre-push hook set.
+CI (push/PR to main/dev/stable):
+  ci.yml / ci        : devops-modules reusable-recorder-ci.yml@dev -> per leg: dev-exec just prepare-ci;
+                       dev-exec just lint; dev-exec just test  (legs: linux-x64, linux-arm64, macos-arm64)
+  ci.yml / packaging : dev-exec just verify-packaging-sources  (linux-x64)
+  ci-reprobuild.yml  : dev-exec repro build --tool-provisioning=nix; dev-exec repro test --tool-provisioning=nix
+                       (legs: linux-x64, linux-arm64, macos-arm64, windows-x64, windows-arm64; Windows uses path)
+  cross-repo-tests.yml: wdio Tolk smoke + deep suites in codetracer-vscode-extension against a nix-built codetracer
+  publish-*.yml      : release-only (`v*` tags / workflow_dispatch); not landing checks.
+
+Steps run here (linux-x64, the one leg shape this VM can host), in order:
+  S0  setup     dev-exec materialisation (CI's setup-dev-env equivalent; not counted as a check)
+  S1  ci        just prepare-ci                       (GITHUB_WORKSPACE=<checkout>, as CI sets it)
+  S2  ci        just lint                             (fmt check, clippy -D warnings, 3 verify scripts)
+  S3  ci        just test                             (ct-print build, cargo test with ct-print required, 2 verify scripts)
+  S4  Justfile  just build
+  S5  ci        just verify-packaging-sources         (5 channel checks)
+  S6  hooks     pre-commit on the STAGED merge result (both hooks) + direct size/.ct check of every changed path
+  S7  reprobuild  repro build --tool-provisioning=nix (through the reprobuild-flavor dev-exec)
+  S8  reprobuild  repro test --tool-provisioning=nix
+  (S7/S8 setup: "Expose owning non-SIP Bash" and the `repro exec` witness, logged before S7.)
+Gate steps defined for this VM: 8 (S1-S8).
+
+=== STEP LOGS (each: command, user, HEAD and tree at its start, complete output, exit status, duration)
+
+=== STEP S0-devenv
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec bash -c "echo dev env: \$(readlink -f \$(ls -d \$HOME/nix-profiles/invocation.*/profile | tail -1)); command -v cargo rustc nim nimble just; cargo --version; rustc --version; cargo clippy --version; cargo fmt --version; nim --version | head -1; nimble --version | head -1; just --version; ruby --version; python3 --version; nix-instantiate --version; echo CARGO_HOME=\$CARGO_HOME"'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:46:41Z
+--- output ---
+remote: Total 163 (delta 21), reused 101 (delta 7), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nix-blockchain-development
+ * branch            223ddf9b71e9849e73caa0773f5f2b836d086836 -> FETCH_HEAD
+remote: Total 719 (delta 101), reused 524 (delta 51), pack-reused 0 (from 0)        
+From https://github.com/ipetkov/crane
+ * branch            2fb033290bf6b23f226d4c8b32f7f7a16b043d7e -> FETCH_HEAD
+remote: Total 1243 (delta 300), reused 1026 (delta 291), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/devops-modules
+ * branch            f975046990ef695ba6037420de404eddd6514682 -> FETCH_HEAD
+remote: Total 62 (delta 1), reused 43 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/ryantm/agenix
+ * branch            b027ee29d959fda4b60b57566d64c98a202e0feb -> FETCH_HEAD
+remote: Total 181 (delta 6), reused 93 (delta 3), pack-reused 0 (from 0)        
+From https://github.com/cachix/cachix
+ * branch            e2cf0e207cb60617a6acfda631ae53266e167260 -> FETCH_HEAD
+remote: Total 723 (delta 108), reused 523 (delta 49), pack-reused 0 (from 0)        
+From https://github.com/ipetkov/crane
+ * branch            6d015ea29630b7ad2402841386da2cb617a470a7 -> FETCH_HEAD
+remote: Total 1603 (delta 208), reused 986 (delta 146), pack-reused 0 (from 0)        
+From https://github.com/cachix/devenv
+ * branch            23120f1b923e80a27facbeb59433688772e854ab -> FETCH_HEAD
+remote: Total 399 (delta 58), reused 232 (delta 28), pack-reused 0 (from 0)        
+From https://github.com/rossng/crate2nix
+ * branch            ba5dd398e31ee422fbe021767eb83b0650303a6e -> FETCH_HEAD
+remote: Total 181 (delta 6), reused 79 (delta 4), pack-reused 0 (from 0)        
+From https://github.com/cachix/cachix
+ * branch            894c649f0daaa38bbcfb21de64be47dfa7cd0ec9 -> FETCH_HEAD
+remote: Total 53 (delta 1), reused 32 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/cachix/git-hooks.nix
+ * branch            2d6f58930fbcd82f6f9fd59fb6d13e37684ca529 -> FETCH_HEAD
+remote: Total 28 (delta 0), reused 13 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/hercules-ci/gitignore.nix
+ * branch            637db329424fd7e46cf4185293b9cc8c88c95394 -> FETCH_HEAD
+remote: Total 85286 (delta 2714), reused 83004 (delta 2685), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                addf7cf5f383a3101ecfba091b98d0a1263dc9b8 -> FETCH_HEAD
+remote: Total 400 (delta 58), reused 233 (delta 28), pack-reused 0 (from 0)        
+From https://github.com/nix-community/crate2nix
+ * branch            7c33e664668faecf7655fa53861d7a80c9e464a2 -> FETCH_HEAD
+remote: Total 111 (delta 8), reused 69 (delta 6), pack-reused 0 (from 0)        
+From https://github.com/numtide/devshell
+ * branch            255a2b1725a20d060f566e4755dbf571bbbb5f76 -> FETCH_HEAD
+remote: Total 80 (delta 9), reused 31 (delta 1), pack-reused 0 (from 0)        
+From https://github.com/hercules-ci/flake-parts
+ * branch            80daad04eddbbf5a4d883996a73f3f542fa437ac -> FETCH_HEAD
+remote: Total 19 (delta 0), reused 9 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/stoeffel/nix-test-runner
+ * branch            c45d45b11ecef3eb9d834c3b6304c05c49b06ca2 -> FETCH_HEAD
+remote: Total 86397 (delta 3108), reused 85650 (delta 3099), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                13b0f9e6ac78abbbb736c635d87845c4f4bee51b -> FETCH_HEAD
+remote: Total 49 (delta 1), reused 28 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/cachix/pre-commit-hooks.nix
+ * branch            a1ef738813b15cf8ec759bdff5761b027e3e1d23 -> FETCH_HEAD
+remote: Total 5954 (delta 697), reused 5483 (delta 667), pack-reused 0 (from 0)        
+From https://github.com/ghostty-org/ghostty
+ * branch            1547dd667ab6d1f4ebcdc7282adc54c95752ee67 -> FETCH_HEAD
+remote: Total 9 (delta 0), reused 4 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/edolstra/flake-compat
+ * branch            f387cd2afec9419c8ee37694406ca490c3f34ee5 -> FETCH_HEAD
+remote: Total 4457 (delta 723), reused 2698 (delta 626), pack-reused 0 (from 0)        
+From https://github.com/nix-community/home-manager
+ * branch            b1f916ba052341edc1f80d4b2399f1092a4873ca -> FETCH_HEAD
+remote: Total 6 (delta 0), reused 5 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/nix-systems/default
+ * branch            da67096a3b9bf56a91d16901293e51ba5b49a27e -> FETCH_HEAD
+remote: Total 27 (delta 2), reused 19 (delta 1), pack-reused 0 (from 0)        
+From https://github.com/mitchellh/zig-overlay
+ * branch            14fe971844e841297ddd2ce9783d6892b467af39 -> FETCH_HEAD
+remote: Total 24 (delta 1), reused 12 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/jcollie/zon2nix
+ * branch            a5a1d412ad1ab6305511997bbc92b3a9dd6cb784 -> FETCH_HEAD
+remote: Total 6175 (delta 730), reused 0 (delta 0), pack-reused 5325 (from 1)        
+From https://codeberg.org/jcollie/zig-overlay
+ * [new branch]      main       -> main
+remote: Total 3056 (delta 305), reused 1676 (delta 241), pack-reused 0 (from 0)        
+From https://github.com/cachix/nix
+ * branch            42d4b7de21c15f28c568410f4383fa06a8458a40 -> FETCH_HEAD
+remote: Total 499 (delta 187), reused 243 (delta 138), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nixd
+ * branch            6bf30951a3dc407a798d30db427e3f96ac9b39f5 -> FETCH_HEAD
+remote: Total 263 (delta 58), reused 148 (delta 44), pack-reused 0 (from 0)        
+From https://github.com/numtide/treefmt-nix
+ * branch            790751ff7fd3801feeaf96d7dc416a8d581265ba -> FETCH_HEAD
+remote: Total 750 (delta 8), reused 675 (delta 5), pack-reused 0 (from 0)        
+From https://github.com/oxalica/rust-overlay
+ * branch            dbba5f888c82ef3ce594c451c33ac2474eb80847 -> FETCH_HEAD
+remote: Total 163 (delta 74), reused 57 (delta 31), pack-reused 0 (from 0)        
+From https://github.com/nix-community/disko
+ * branch            63b4e7e6cf75307c1d26ac3762b886b5b0247267 -> FETCH_HEAD
+remote: Total 5227 (delta 52), reused 4951 (delta 52), pack-reused 0 (from 0)        
+From https://github.com/PetarKirov/dlang.nix
+ * branch            24fb2dc3c7fc8bcabbdf1a96035a5d9acfaef31e -> FETCH_HEAD
+remote: Total 68049 (delta 1990), reused 50768 (delta 1048), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                d8fe5e6c92d0d190646fb9f1056741a229980089 -> FETCH_HEAD
+remote: Total 338 (delta 57), reused 228 (delta 36), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/ethereum.nix
+ * branch            a1987c63f20a4b6c45ce3e8b5d5cd22fffb6d4ba -> FETCH_HEAD
+remote: Total 15 (delta 2), reused 4 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/shazow/foundry.nix
+ * branch            47ba6d3b02bf3faaa857d3572df82ff186d5279a -> FETCH_HEAD
+remote: Total 28 (delta 1), reused 11 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/nix-community/fenix
+ * branch            f54d645218048a7abe226983a922cdaca63cd845 -> FETCH_HEAD
+remote: Total 2502 (delta 433), reused 1269 (delta 269), pack-reused 0 (from 0)        
+From https://github.com/rust-lang/rust-analyzer
+ * branch            73ca1d4ef136e2367627d698f00db94882b49440 -> FETCH_HEAD
+remote: Total 14 (delta 0), reused 9 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/edolstra/flake-compat
+ * branch            5edf11c44bc78a0d334f6334cdaf7d60d732daab -> FETCH_HEAD
+remote: Total 87 (delta 10), reused 44 (delta 3), pack-reused 0 (from 0)        
+From https://github.com/hercules-ci/flake-parts
+ * branch            0678d8986be1661af6bb555f3489f2fdfc31f6ff -> FETCH_HEAD
+remote: Total 29 (delta 1), reused 20 (delta 1), pack-reused 0 (from 0)        
+From https://github.com/numtide/flake-utils
+ * branch            11707dc2f618dd54ca8739b309ec4fc024de578b -> FETCH_HEAD
+remote: Total 57 (delta 0), reused 35 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/gytis-ivaskevicius/flake-utils-plus
+ * branch            afcb15b845e74ac5e998358709b2b5fe42a948d1 -> FETCH_HEAD
+remote: Total 52 (delta 1), reused 26 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/cachix/git-hooks.nix
+ * branch            3cfd774b0a530725a077e17354fbdb87ea1c4aad -> FETCH_HEAD
+remote: Total 238 (delta 8), reused 170 (delta 4), pack-reused 0 (from 0)        
+From https://github.com/hercules-ci/hercules-ci-effects
+ * branch            e2456ee419f9d75f8382e3d6c5af4690b316a5a8 -> FETCH_HEAD
+remote: Total 5017 (delta 838), reused 3040 (delta 709), pack-reused 0 (from 0)        
+From https://github.com/nix-community/home-manager
+ * branch            db7d5e2332710f5abb088f6b5de927d7f9511b35 -> FETCH_HEAD
+remote: Total 4937 (delta 826), reused 2938 (delta 693), pack-reused 0 (from 0)        
+From https://github.com/nix-community/home-manager
+ * branch            2f419037039a152448c5f4ae9494154753d1b399 -> FETCH_HEAD
+remote: Total 439 (delta 65), reused 261 (delta 31), pack-reused 0 (from 0)        
+From https://github.com/numtide/llm-agents.nix
+ * branch            23c09efecabc16a77465f427704bbdbe6638118e -> FETCH_HEAD
+remote: Total 94 (delta 8), reused 69 (delta 3), pack-reused 0 (from 0)        
+From https://github.com/numtide/blueprint
+ * branch            56131e8628f173d24a27f6d27c0215eff57e40dd -> FETCH_HEAD
+remote: Total 320 (delta 46), reused 206 (delta 24), pack-reused 0 (from 0)        
+From https://github.com/nix-community/bun2nix
+ * branch            e659e1cc4b8e1b21d0aa85f1c481f9db61ecfa98 -> FETCH_HEAD
+remote: Total 103 (delta 2), reused 14 (delta 1), pack-reused 0 (from 0)        
+From https://github.com/astro/microvm.nix
+ * branch            9ddb425679d44e6e1e5cd5df9db0c42ed99df4a4 -> FETCH_HEAD
+remote: Total 22 (delta 0), reused 15 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/ralismark/nix-appimage
+ * branch            7946addbc0d97e358a6d7aefe5e82310f0fe6b18 -> FETCH_HEAD
+remote: Total 10 (delta 1), reused 4 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/NixOS/bundlers
+ * branch            7bb70086c2dad3eecae4805f4d758c80e3cba960 -> FETCH_HEAD
+remote: Total 9 (delta 0), reused 4 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/edolstra/flake-compat
+ * branch            ff81ac966bb2cae68946d5ed5fc4994f96d0ffec -> FETCH_HEAD
+remote: Total 31 (delta 2), reused 13 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nix-bundle
+ * branch            eff01593f62794d458ec714090091419194ab64d -> FETCH_HEAD
+remote: Total 14 (delta 0), reused 10 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/juliosueiras-nix/nix-utils
+ * branch            53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0 -> FETCH_HEAD
+remote: Total 24 (delta 0), reused 15 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/numtide/flake-utils
+ * branch            f7e004a55b120c02ecb6219596820fcd32ca8772 -> FETCH_HEAD
+remote: Total 45195 (delta 1231), reused 36546 (delta 873), pack-reused 0 (from 0)        
+From https://github.com/nixos/nixpkgs
+ * branch              3788c68def67ca7949e0864c27638d484389363d -> FETCH_HEAD
+remote: Total 326 (delta 25), reused 152 (delta 20), pack-reused 0 (from 0)        
+From https://github.com/nix-darwin/nix-darwin
+ * branch            c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74 -> FETCH_HEAD
+remote: Total 325 (delta 25), reused 151 (delta 20), pack-reused 0 (from 0)        
+From https://github.com/nix-darwin/nix-darwin
+ * branch            8c62fba0854ba15c8917aed18894dbccb48a3777 -> FETCH_HEAD
+remote: Total 132 (delta 9), reused 52 (delta 4), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nix-on-droid
+ * branch            55b6449b4582a4ba3ce712543c973360a026db7d -> FETCH_HEAD
+remote: Total 65 (delta 10), reused 50 (delta 9), pack-reused 0 (from 0)        
+From https://github.com/Gerschtli/nix-formatter-pack
+ * branch            2de39dedd79aab14c01b9e2934842051a160ffa5 -> FETCH_HEAD
+remote: Total 58831 (delta 1758), reused 42626 (delta 965), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  9a333eaa80901efe01df07eade2c16d183761fa3 -> FETCH_HEAD
+remote: Total 69596 (delta 2524), reused 53245 (delta 1721), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  49ee0e94463abada1de470c9c07bfc12b36dcf40 -> FETCH_HEAD
+remote: Total 42 (delta 13), reused 28 (delta 9), pack-reused 0 (from 0)        
+From https://github.com/andreymatin/scss-reset
+ * branch            0cf50e27a4e95e9bb5b1715eedf9c54dee1a5a91 -> FETCH_HEAD
+remote: Total 190 (delta 7), reused 98 (delta 5), pack-reused 0 (from 0)        
+From https://github.com/oddlama/nix-topology
+ * branch            28e9dc901ff38a8fa2d24bccd5f89511d6d8324e -> FETCH_HEAD
+remote: Total 81 (delta 5), reused 31 (delta 2), pack-reused 0 (from 0)        
+From https://github.com/nlewo/nix2container
+ * branch            76be9608a7f4d6c985d28b0e7be903ae2547df3e -> FETCH_HEAD
+remote: Total 499 (delta 187), reused 255 (delta 139), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nixd
+ * branch            d37a39b1a53a5aa0e5e76cbe753b4228a0852a68 -> FETCH_HEAD
+remote: Total 81442 (delta 2221), reused 66541 (delta 1760), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  ac62194c3917d5f474c1a844b6fd6da2db95077d -> FETCH_HEAD
+remote: Total 89814 (delta 3893), reused 89403 (delta 3885), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  b25309931cfda5f0b8805f462a29897eeae50168 -> FETCH_HEAD
+remote: Total 106 (delta 11), reused 46 (delta 4), pack-reused 0 (from 0)        
+From https://github.com/numtide/nixos-anywhere
+ * branch            92f82c5196a5f8588be4967e535c4cfd35e85902 -> FETCH_HEAD
+remote: Total 48 (delta 5), reused 20 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/Enzime/nix-vm-test
+ * branch            58c15f78947b431d6c206e0966500c7e9139bd2f -> FETCH_HEAD
+remote: Total 52 (delta 1), reused 28 (delta 1), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nixos-images
+ * branch            10f08bc246d2be8fb588b6f1d30fcb073814432a -> FETCH_HEAD
+remote: Total 88888 (delta 3707), reused 87086 (delta 3668), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  549bd84d6279f9852cae6225e372cc67fb91a4c1 -> FETCH_HEAD
+remote: Total 8000 (delta 897), reused 6053 (delta 797), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild
+ * branch            d6f04a28436028fc7847d57a953e14bac66756df -> FETCH_HEAD
+remote: Total 6535 (delta 674), reused 3782 (delta 511), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/codetracer
+ * branch            008950fa91fdd68a44f77f9c454eff5b7bf139fa -> FETCH_HEAD
+remote: Total 347 (delta 8), reused 172 (delta 6), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/codetracer-trace-format-nim
+ * branch            31be9a10007c007af429951616c13bc275587c76 -> FETCH_HEAD
+remote: Total 896 (delta 118), reused 713 (delta 118), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/io-mon
+ * branch            e05beda08343b04b3d53f008ebcd0fe7bd27d8b1 -> FETCH_HEAD
+remote: Total 28 (delta 0), reused 15 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/nim-lang/checksums
+ * branch            0b8e46379c5bc1bf73d8b3011908389c60fb9b98 -> FETCH_HEAD
+remote: Total 4447 (delta 4241), reused 4417 (delta 4229), pack-reused 0 (from 0)        
+From https://github.com/nim-lang/csources_v3
+ * branch            eeab3ac46e93f10efda8e58c4db02b9438319d71 -> FETCH_HEAD
+remote: Total 1080 (delta 36), reused 685 (delta 26), pack-reused 0 (from 0)        
+From https://github.com/nim-lang/nimony
+ * branch            bbfb21529845567c55b67d176354daef0e7d6c29 -> FETCH_HEAD
+remote: Total 17 (delta 1), reused 10 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nim-result
+ * branch            df8113dda4c2d74d460a8fa98252b0b771bf1f27 -> FETCH_HEAD
+remote: Total 122 (delta 3), reused 85 (delta 3), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nim-shm-gset
+ * branch            6333cc915689559b00f81371734783c2e894ca45 -> FETCH_HEAD
+remote: Total 31 (delta 0), reused 26 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nim-shm-queue
+ * branch            84fd76b174d4868e703ba3d599668ee340e0b6ea -> FETCH_HEAD
+remote: Total 131 (delta 2), reused 86 (delta 2), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nim-stackable-hooks
+ * branch            75334780682e70b1adb58bf813d869e7f5df63f5 -> FETCH_HEAD
+remote: Total 108 (delta 4), reused 52 (delta 2), pack-reused 0 (from 0)        
+From https://github.com/status-im/nim-stew
+ * branch            83eb1157963b7f49351dbdd858355fa990bbe23c -> FETCH_HEAD
+remote: Total 76 (delta 18), reused 36 (delta 15), pack-reused 0 (from 0)        
+From https://github.com/cheatfate/nimcrypto
+ * branch            69eec0375dd146aede41f920c702c531bfe89c6b -> FETCH_HEAD
+remote: Total 1214 (delta 297), reused 960 (delta 283), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/devops-modules
+ * branch            8fc6d8309512676b9e1ec552b694df2620a26171 -> FETCH_HEAD
+remote: Total 5017 (delta 838), reused 3039 (delta 709), pack-reused 0 (from 0)        
+From https://github.com/nix-community/home-manager
+ * branch              32904dfe1cf86039f3c8c9f41f94e1cfd76dbb34 -> FETCH_HEAD
+remote: Total 89836 (delta 3878), reused 89539 (delta 3873), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  26f4107e47e3ad0ffd0db220469ba83b6f6d96e8 -> FETCH_HEAD
+remote: Total 125 (delta 17), reused 59 (delta 11), pack-reused 0 (from 0)        
+From https://github.com/terranix/terranix
+ * branch            306ce146bf0324dc3b3c45c095036b6f0e26bf35 -> FETCH_HEAD
+remote: Total 15 (delta 0), reused 6 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/nix-community/nixos-vscode-server
+ * branch            92ce71c3ba5a94f854e02d57b14af4997ab54ef0 -> FETCH_HEAD
+remote: Total 17 (delta 0), reused 17 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild-brew-packages
+ * branch            49f4057f05b2ebd69d764208279ad5c8b1379fab -> FETCH_HEAD
+remote: Total 56 (delta 1), reused 43 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild-ct-test-runner
+ * branch            69167f4226e0faca4fb64cb0e913c7b49eddf853 -> FETCH_HEAD
+remote: Total 14 (delta 0), reused 8 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild-nix-packages
+ * branch            bb14c2e1b25e50be320261bea93400263f2deeb5 -> FETCH_HEAD
+remote: Total 27 (delta 0), reused 14 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild-test-adapters
+ * branch            b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24 -> FETCH_HEAD
+remote: Total 550 (delta 19), reused 302 (delta 17), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/runquota
+ * branch            9818dc0c90be8ba7993424a7bbfbb6e009ffa965 -> FETCH_HEAD
+remote: Total 148 (delta 9), reused 119 (delta 8), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/nim-shm-lease
+ * branch            22e3100cdb4fbc374689ddac55b4b32c90654140 -> FETCH_HEAD
+remote: Total 1164 (delta 212), reused 863 (delta 162), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/reprobuild-packages
+ * branch            4e2fd1dcabf8ae8eac28a2d27c3160233589c1e6 -> FETCH_HEAD
+remote: Total 26 (delta 0), reused 23 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/stackable-hooks-macos-tools
+ * branch            1ad378d58776ec9b6cc73e1c27b8e53c15676f03 -> FETCH_HEAD
+remote: Total 92247 (delta 4324), reused 87730 (delta 4244), pack-reused 0 (from 0)        
+From https://github.com/NixOS/nixpkgs
+ * branch                  8ce4ef6cb6f871616146b9fe26d2a5ae594e94fe -> FETCH_HEAD
+remote: Total 80 (delta 0), reused 41 (delta 0), pack-reused 0 (from 0)        
+From https://github.com/metacraft-labs/test-certificates-tools
+ * branch            4b395de551d86c745d6eb8ebf7c7228df25298f5 -> FETCH_HEAD
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+• Updated input 'mcl-blockchain':
+    'github:metacraft-labs/nix-blockchain-development/223ddf9b71e9849e73caa0773f5f2b836d086836?narHash=sha256-AZizjx8b1hTXfPBHLg4giJIrB6nao7NvysFDtgry1q8%3D' (2026-11-06)
+  → 'git+https://github.com/metacraft-labs/nix-blockchain-development?ref=refs/heads/dev&rev=223ddf9b71e9849e73caa0773f5f2b836d086836&shallow=1' (2026-11-06)
+• Updated input 'mcl-blockchain/crane':
+    'github:ipetkov/crane/2fb033290bf6b23f226d4c8b32f7f7a16b043d7e?narHash=sha256-9/9ntI0D%2BHbN4G0TrK3KmHbTvwgswz7p8IEJsWyef8Q%3D' (2026-01-07)
+  → 'git+https://github.com/ipetkov/crane?ref=refs/heads/master&rev=2fb033290bf6b23f226d4c8b32f7f7a16b043d7e&shallow=1' (2026-01-07)
+• Updated input 'mcl-blockchain/nixos-modules':
+    'github:metacraft-labs/devops-modules/f975046990ef695ba6037420de404eddd6514682?narHash=sha256-HQdRg4q/xALPZsuy6JEP9erCtRK2IbzZ6nshBTFeZlc%3D' (2026-11-03)
+  → 'git+https://github.com/metacraft-labs/devops-modules?ref=refs/heads/dev&rev=f975046990ef695ba6037420de404eddd6514682&shallow=1' (2026-11-03)
+• Updated input 'mcl-blockchain/nixos-modules/agenix':
+    'github:ryantm/agenix/b027ee29d959fda4b60b57566d64c98a202e0feb?narHash=sha256-9VnK6Oqai65puVJ4WYtCTvlJeXxMzAp/69HhQuTdl/I%3D' (2026-02-04)
+  → 'git+https://github.com/ryantm/agenix?ref=refs/heads/main&rev=b027ee29d959fda4b60b57566d64c98a202e0feb&shallow=1' (2026-02-04)
+• Updated input 'mcl-blockchain/nixos-modules/cachix':
+    'github:cachix/cachix/e2cf0e207cb60617a6acfda631ae53266e167260?narHash=sha256-pJGka1jWBVuKW06N4KnS2DAi5AhBMzPGWFf4B5CFIfo%3D' (2026-05-01)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=e2cf0e207cb60617a6acfda631ae53266e167260&shallow=1' (2026-05-01)
+• Updated input 'mcl-blockchain/nixos-modules/crane':
+    'github:ipetkov/crane/6d015ea29630b7ad2402841386da2cb617a470a7?narHash=sha256-cM/AuKy5tMhwOOQIbha8ZRRMHVfNf7cv2aljIw%2BqoCg%3D' (2026-05-06)
+  → 'git+https://github.com/ipetkov/crane?ref=refs/heads/master&rev=6d015ea29630b7ad2402841386da2cb617a470a7&shallow=1' (2026-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/devenv':
+    'github:cachix/devenv/23120f1b923e80a27facbeb59433688772e854ab?narHash=sha256-q/E8JCHXLp7%2BT/SfSR3vN9KjDtCi5lB0xdgh4LcEOJc%3D' (2026-05-08)
+  → 'git+https://github.com/cachix/devenv?ref=refs/heads/main&rev=23120f1b923e80a27facbeb59433688772e854ab&shallow=1' (2026-05-08)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix':
+    'github:rossng/crate2nix/ba5dd398e31ee422fbe021767eb83b0650303a6e?narHash=sha256-8s28pzmQ6TOIUzznwFibtW1CMieMUl1rYJIxoQYor58%3D' (2026-02-27)
+  → 'git+https://github.com/rossng/crate2nix?ref=refs/heads/master&rev=ba5dd398e31ee422fbe021767eb83b0650303a6e&shallow=1' (2026-02-27)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/cachix':
+    'github:cachix/cachix/894c649f0daaa38bbcfb21de64be47dfa7cd0ec9?narHash=sha256-WaTs0t1CxhgxbIuvQ97OFhDTVUGd1HA%2BKzLZUZBhe0s%3D' (2026-01-06)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=894c649f0daaa38bbcfb21de64be47dfa7cd0ec9&shallow=1' (2026-01-06)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/cachix/git-hooks':
+    'github:cachix/git-hooks.nix/2d6f58930fbcd82f6f9fd59fb6d13e37684ca529?narHash=sha256-%2BZDU2d%2BvzWkEJiqprvV5PR26DVFN2vgddwG5SnPZcUM%3D' (2025-12-10)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=2d6f58930fbcd82f6f9fd59fb6d13e37684ca529&shallow=1' (2025-12-10)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/cachix/git-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/cachix/nixpkgs':
+    'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D' (2025-12-08)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1' (2025-12-08)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable':
+    'github:nix-community/crate2nix/7c33e664668faecf7655fa53861d7a80c9e464a2?narHash=sha256-SUuruvw1/moNzCZosHaa60QMTL%2BL9huWdsCBN6XZIic%3D' (2026-01-28)
+  → 'git+https://github.com/nix-community/crate2nix?ref=refs/heads/master&rev=7c33e664668faecf7655fa53861d7a80c9e464a2&shallow=1' (2026-01-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix':
+    'github:cachix/cachix/894c649f0daaa38bbcfb21de64be47dfa7cd0ec9?narHash=sha256-WaTs0t1CxhgxbIuvQ97OFhDTVUGd1HA%2BKzLZUZBhe0s%3D' (2026-01-06)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=894c649f0daaa38bbcfb21de64be47dfa7cd0ec9&shallow=1' (2026-01-06)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/git-hooks':
+    'github:cachix/git-hooks.nix/2d6f58930fbcd82f6f9fd59fb6d13e37684ca529?narHash=sha256-%2BZDU2d%2BvzWkEJiqprvV5PR26DVFN2vgddwG5SnPZcUM%3D' (2025-12-10)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=2d6f58930fbcd82f6f9fd59fb6d13e37684ca529&shallow=1' (2025-12-10)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/git-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/nixpkgs':
+    'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D' (2025-12-08)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1' (2025-12-08)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/flake-parts':
+    'github:hercules-ci/flake-parts/80daad04eddbbf5a4d883996a73f3f542fa437ac?narHash=sha256-PVvu7OqHBGWN16zSi6tEmPwwHQ4rLPU9Plvs8/1TUBY%3D' (2026-01-11)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=80daad04eddbbf5a4d883996a73f3f542fa437ac&shallow=1' (2026-01-11)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/nix-test-runner':
+    'github:stoeffel/nix-test-runner/c45d45b11ecef3eb9d834c3b6304c05c49b06ca2?narHash=sha256-FKJykltAN/g3eIceJl4SfDnnyuH2jHImhMrXS2KvGIs%3D' (2020-05-06)
+  → 'git+https://github.com/stoeffel/nix-test-runner?ref=refs/heads/master&rev=c45d45b11ecef3eb9d834c3b6304c05c49b06ca2&shallow=1' (2020-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/nixpkgs':
+    'github:NixOS/nixpkgs/13b0f9e6ac78abbbb736c635d87845c4f4bee51b?narHash=sha256-Gf1dFYgD344WZ3q0LPlRoWaNdNQq8kSBDLEWulRQSEs%3D' (2026-01-26)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=13b0f9e6ac78abbbb736c635d87845c4f4bee51b&shallow=1' (2026-01-26)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/pre-commit-hooks':
+    'github:cachix/pre-commit-hooks.nix/a1ef738813b15cf8ec759bdff5761b027e3e1d23?narHash=sha256-Efs3VUPelRduf3PpfPP2ovEB4CXT7vHf8W%2Bxc49RL/U%3D' (2026-01-22)
+  → 'git+https://github.com/cachix/pre-commit-hooks.nix?ref=refs/heads/master&rev=a1ef738813b15cf8ec759bdff5761b027e3e1d23&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/crate2nix_stable/pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/flake-parts':
+    'github:hercules-ci/flake-parts/80daad04eddbbf5a4d883996a73f3f542fa437ac?narHash=sha256-PVvu7OqHBGWN16zSi6tEmPwwHQ4rLPU9Plvs8/1TUBY%3D' (2026-01-11)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=80daad04eddbbf5a4d883996a73f3f542fa437ac&shallow=1' (2026-01-11)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/nix-test-runner':
+    'github:stoeffel/nix-test-runner/c45d45b11ecef3eb9d834c3b6304c05c49b06ca2?narHash=sha256-FKJykltAN/g3eIceJl4SfDnnyuH2jHImhMrXS2KvGIs%3D' (2020-05-06)
+  → 'git+https://github.com/stoeffel/nix-test-runner?ref=refs/heads/master&rev=c45d45b11ecef3eb9d834c3b6304c05c49b06ca2&shallow=1' (2020-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/pre-commit-hooks':
+    'github:cachix/pre-commit-hooks.nix/a1ef738813b15cf8ec759bdff5761b027e3e1d23?narHash=sha256-Efs3VUPelRduf3PpfPP2ovEB4CXT7vHf8W%2Bxc49RL/U%3D' (2026-01-22)
+  → 'git+https://github.com/cachix/pre-commit-hooks.nix?ref=refs/heads/master&rev=a1ef738813b15cf8ec759bdff5761b027e3e1d23&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/crate2nix/pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty':
+    'github:ghostty-org/ghostty/1547dd667ab6d1f4ebcdc7282adc54c95752ee67?narHash=sha256-dZFc%2B8az7BUIs8%2Bv45XqNnY5G6oXEwVfVVHZQuATSGQ%3D' (2026-05-03)
+  → 'git+https://github.com/ghostty-org/ghostty?ref=refs/heads/main&rev=1547dd667ab6d1f4ebcdc7282adc54c95752ee67&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/flake-compat':
+    'github:edolstra/flake-compat/f387cd2afec9419c8ee37694406ca490c3f34ee5?narHash=sha256-XKUZz9zewJNUj46b4AJdiRZJAvSZ0Dqj2BNfXvFlJC4%3D' (2025-10-27)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=f387cd2afec9419c8ee37694406ca490c3f34ee5&shallow=1' (2025-10-27)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/home-manager':
+    'github:nix-community/home-manager/b1f916ba052341edc1f80d4b2399f1092a4873ca?narHash=sha256-Ucci8mu8QfxwzyfER2DQDbvW9t1BnTUJhBmY7ybralo%3D' (2026-02-08)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=b1f916ba052341edc1f80d4b2399f1092a4873ca&shallow=1' (2026-02-08)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/zig':
+    'github:mitchellh/zig-overlay/14fe971844e841297ddd2ce9783d6892b467af39?narHash=sha256-G6B7Q4TXn7MZ1mB%2Bf9rymjsYF5PLWoSvmbxijb/99bw%3D' (2026-04-21)
+  → 'git+https://github.com/mitchellh/zig-overlay?ref=refs/heads/main&rev=14fe971844e841297ddd2ce9783d6892b467af39&shallow=1' (2026-04-21)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/zon2nix':
+    'github:jcollie/zon2nix/a5a1d412ad1ab6305511997bbc92b3a9dd6cb784?narHash=sha256-eLxQaD0wc96Neqkln8wHS0rNq/chPODifFkhwrwilEU%3D' (2026-04-27)
+  → 'git+https://github.com/jcollie/zon2nix?ref=refs/heads/main&rev=a5a1d412ad1ab6305511997bbc92b3a9dd6cb784&shallow=1' (2026-04-27)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/ghostty/zon2nix/zig':
+    'git+https://codeberg.org/jcollie/zig-overlay.git?ref=refs/heads/main&rev=2c781c0609ecda600ab98f98cca417bbd981bd53' (2026-04-26)
+  → 'git+https://codeberg.org/jcollie/zig-overlay.git?ref=refs/heads/main&rev=de8d4a05df61a8081324f9f44fb63f7175808c80' (2026-12-05)
+• Added input 'mcl-blockchain/nixos-modules/devenv/ghostty/zon2nix/zig/zon2nix':
+    'github:jcollie/zon2nix/8e91c0d44aa49d0ac415f7e3046662e9aa754335?narHash=sha256-Eo3hR521Yc2Gsqw7m/aqd5sn3/qi0XoSpJBIPPIYKkg%3D' (2026-09-28)
+• Added input 'mcl-blockchain/nixos-modules/devenv/ghostty/zon2nix/zig/zon2nix/nixpkgs':
+    follows 'mcl-blockchain/nixos-modules/devenv/ghostty/zon2nix/zig/nixpkgs'
+• Updated input 'mcl-blockchain/nixos-modules/devenv/nix':
+    'github:cachix/nix/42d4b7de21c15f28c568410f4383fa06a8458a40?narHash=sha256-g2KEBuHpc3a56c%2BjPcg0%2Bw6LSuIj6f%2BzzdztLCOyIhc%3D' (2026-04-18)
+  → 'git+https://github.com/cachix/nix?ref=refs/heads/master&rev=42d4b7de21c15f28c568410f4383fa06a8458a40&shallow=1' (2026-04-18)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/nixd':
+    'github:nix-community/nixd/6bf30951a3dc407a798d30db427e3f96ac9b39f5?narHash=sha256-BhY3D5DhpDnnUcaY%2BAL/cpyYX%2BOIjQgnAkbPLZ08C38%3D' (2026-04-28)
+  → 'git+https://github.com/nix-community/nixd?ref=refs/heads/main&rev=6bf30951a3dc407a798d30db427e3f96ac9b39f5&shallow=1' (2026-04-28)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/nixd/treefmt-nix':
+    'github:numtide/treefmt-nix/790751ff7fd3801feeaf96d7dc416a8d581265ba?narHash=sha256-pc20NRoMdiar8oPQceQT47UUZMBTiMdUuWrYu2obUP0%3D' (2026-04-08)
+  → 'git+https://github.com/numtide/treefmt-nix?ref=refs/heads/main&rev=790751ff7fd3801feeaf96d7dc416a8d581265ba&shallow=1' (2026-04-08)
+• Updated input 'mcl-blockchain/nixos-modules/devenv/rust-overlay':
+    'github:oxalica/rust-overlay/dbba5f888c82ef3ce594c451c33ac2474eb80847?narHash=sha256-Lqv9MZO0XAGcMbXJU%2BULBSMD41Pf391uJehylUQKe7Y%3D' (2026-05-03)
+  → 'git+https://github.com/oxalica/rust-overlay?ref=refs/heads/master&rev=dbba5f888c82ef3ce594c451c33ac2474eb80847&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/disko':
+    'github:nix-community/disko/63b4e7e6cf75307c1d26ac3762b886b5b0247267?narHash=sha256-8GzXDOXckDWwST8TY5DbwYFjdvQLlP7K9CLSVx6iTTo%3D' (2026-05-02)
+  → 'git+https://github.com/nix-community/disko?ref=refs/heads/master&rev=63b4e7e6cf75307c1d26ac3762b886b5b0247267&shallow=1' (2026-05-02)
+• Updated input 'mcl-blockchain/nixos-modules/dlang-nix':
+    'github:PetarKirov/dlang.nix/24fb2dc3c7fc8bcabbdf1a96035a5d9acfaef31e?narHash=sha256-vBrB1dXAjdzn3Pv6TdFU4S3fNm455zEt5FPGlK9ImX8%3D' (2026-06-27)
+  → 'git+https://github.com/PetarKirov/dlang.nix?ref=refs/heads/main&rev=24fb2dc3c7fc8bcabbdf1a96035a5d9acfaef31e&shallow=1' (2026-06-27)
+• Updated input 'mcl-blockchain/nixos-modules/dlang-nix/nixpkgs':
+    'github:NixOS/nixpkgs/d8fe5e6c92d0d190646fb9f1056741a229980089?narHash=sha256-iMUFArF0WCatKK6RzfUJknjem0H9m4KgorO/p3Dopkk%3D' (2024-03-29)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=d8fe5e6c92d0d190646fb9f1056741a229980089&shallow=1' (2024-03-29)
+• Updated input 'mcl-blockchain/nixos-modules/ethereum-nix':
+    'github:metacraft-labs/ethereum.nix/a1987c63f20a4b6c45ce3e8b5d5cd22fffb6d4ba?narHash=sha256-LgxXAiQpvNUuo9o00Dlds2Lr4bJ4lVXpE/awddJZ224%3D' (2025-11-06)
+  → 'git+https://github.com/metacraft-labs/ethereum.nix?ref=refs/heads/dev&rev=a1987c63f20a4b6c45ce3e8b5d5cd22fffb6d4ba&shallow=1' (2025-11-06)
+• Updated input 'mcl-blockchain/nixos-modules/ethereum-nix/foundry-nix':
+    'github:shazow/foundry.nix/47ba6d3b02bf3faaa857d3572df82ff186d5279a?narHash=sha256-FuxbXLDArxD1NeRR8zNnsb8Xww5/%2BqdMwzN1m8Kow/M%3D' (2025-10-04)
+  → 'git+https://github.com/shazow/foundry.nix?ref=refs/heads/main&rev=47ba6d3b02bf3faaa857d3572df82ff186d5279a&shallow=1' (2025-10-04)
+• Updated input 'mcl-blockchain/nixos-modules/fenix':
+    'github:nix-community/fenix/f54d645218048a7abe226983a922cdaca63cd845?narHash=sha256-a8p3JMunVzj0o86V9CNTyEFw7z4105QWl%2BbEz6Du8Jw%3D' (2026-05-09)
+  → 'git+https://github.com/nix-community/fenix?ref=refs/heads/main&rev=f54d645218048a7abe226983a922cdaca63cd845&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/fenix/rust-analyzer-src':
+    'github:rust-lang/rust-analyzer/73ca1d4ef136e2367627d698f00db94882b49440?narHash=sha256-RUZuOfzouSaK/VjcOCU/P5Nb3EhpM8qGnIcHWIIo4Sw%3D' (2026-05-08)
+  → 'git+https://github.com/rust-lang/rust-analyzer?ref=refs/heads/master&rev=73ca1d4ef136e2367627d698f00db94882b49440&shallow=1' (2026-05-08)
+• Updated input 'mcl-blockchain/nixos-modules/flake-compat':
+    'github:edolstra/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'mcl-blockchain/nixos-modules/flake-parts':
+    'github:hercules-ci/flake-parts/0678d8986be1661af6bb555f3489f2fdfc31f6ff?narHash=sha256-qIoWPDs%2B0/8JecyYgE3gpKQxW/4bLW/gp45vow9ioCQ%3D' (2026-05-05)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=0678d8986be1661af6bb555f3489f2fdfc31f6ff&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/flake-utils-plus':
+    'github:gytis-ivaskevicius/flake-utils-plus/afcb15b845e74ac5e998358709b2b5fe42a948d1?narHash=sha256-4WNeriUToshQ/L5J%2BdTSWC5OJIwT39SEP7V7oylndi8%3D' (2025-02-03)
+  → 'git+https://github.com/gytis-ivaskevicius/flake-utils-plus?ref=refs/heads/master&rev=afcb15b845e74ac5e998358709b2b5fe42a948d1&shallow=1' (2025-02-03)
+• Updated input 'mcl-blockchain/nixos-modules/git-hooks-nix':
+    'github:cachix/git-hooks.nix/3cfd774b0a530725a077e17354fbdb87ea1c4aad?narHash=sha256-PcRvlWayisPSjd0UcRQbhG8Oqw78AcPE6x872cPRHN8%3D' (2026-04-21)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=3cfd774b0a530725a077e17354fbdb87ea1c4aad&shallow=1' (2026-04-21)
+• Updated input 'mcl-blockchain/nixos-modules/git-hooks-nix/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/hercules-ci-effects':
+    'github:hercules-ci/hercules-ci-effects/e2456ee419f9d75f8382e3d6c5af4690b316a5a8?narHash=sha256-wA%2BONiwbvQIy7ERJx/ruhV7y5xku6XKstXCII5bIbdI%3D' (2026-04-19)
+  → 'git+https://github.com/hercules-ci/hercules-ci-effects?ref=refs/heads/master&rev=e2456ee419f9d75f8382e3d6c5af4690b316a5a8&shallow=1' (2026-04-19)
+• Updated input 'mcl-blockchain/nixos-modules/home-manager':
+    'github:nix-community/home-manager/db7d5e2332710f5abb088f6b5de927d7f9511b35?narHash=sha256-f%2BkOxEmOUnQazVAmGg0i8hzwgd1kX/geY%2Bk/Dpheye8%3D' (2026-10-03)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=db7d5e2332710f5abb088f6b5de927d7f9511b35&shallow=1' (2026-10-03)
+• Updated input 'mcl-blockchain/nixos-modules/home-manager-unstable':
+    'github:nix-community/home-manager/2f419037039a152448c5f4ae9494154753d1b399?narHash=sha256-ImoT/wqmgMImf2dAC%2BE0MverAdA4QXsedOeES9B7Ezw%3D' (2026-05-09)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=2f419037039a152448c5f4ae9494154753d1b399&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/llm-agents':
+    'github:numtide/llm-agents.nix/23c09efecabc16a77465f427704bbdbe6638118e?narHash=sha256-2EH8Y8LiLrFAaetMWFtx8twxi4WqKTeoKKoVlWo7Z/Q%3D' (2026-05-09)
+  → 'git+https://github.com/numtide/llm-agents.nix?ref=refs/heads/main&rev=23c09efecabc16a77465f427704bbdbe6638118e&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/llm-agents/blueprint':
+    'github:numtide/blueprint/56131e8628f173d24a27f6d27c0215eff57e40dd?narHash=sha256-Dt9t1TGRmJFc0xVYhttNBD6QsAgHOHCArqGa0AyjrJY%3D' (2026-04-15)
+  → 'git+https://github.com/numtide/blueprint?ref=refs/heads/main&rev=56131e8628f173d24a27f6d27c0215eff57e40dd&shallow=1' (2026-04-15)
+• Updated input 'mcl-blockchain/nixos-modules/llm-agents/bun2nix':
+    'github:nix-community/bun2nix/e659e1cc4b8e1b21d0aa85f1c481f9db61ecfa98?narHash=sha256-1xW7cRZNsFNPQD%2BcE0fwnLVStnDth0HSoASEIFeT7uI%3D' (2026-04-28)
+  → 'git+https://github.com/nix-community/bun2nix?ref=refs/heads/master&rev=e659e1cc4b8e1b21d0aa85f1c481f9db61ecfa98&shallow=1' (2026-04-28)
+• Updated input 'mcl-blockchain/nixos-modules/llm-agents/flake-parts':
+    'github:hercules-ci/flake-parts/0678d8986be1661af6bb555f3489f2fdfc31f6ff?narHash=sha256-qIoWPDs%2B0/8JecyYgE3gpKQxW/4bLW/gp45vow9ioCQ%3D' (2026-05-05)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=0678d8986be1661af6bb555f3489f2fdfc31f6ff&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/llm-agents/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/microvm':
+    'github:astro/microvm.nix/9ddb425679d44e6e1e5cd5df9db0c42ed99df4a4?narHash=sha256-zfYJAAVau1dDlVo8PfA0oQFVwvRjpp8Zz%2BT61%2BywogI%3D' (2026-05-09)
+  → 'git+https://github.com/astro/microvm.nix?ref=refs/heads/main&rev=9ddb425679d44e6e1e5cd5df9db0c42ed99df4a4&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/nix-appimage':
+    'github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18?narHash=sha256-jd0QwCVz4O1sHHkeaZILD/7D6oyalceEJ4EFnWCgm0k%3D' (2025-09-15)
+  → 'git+https://github.com/ralismark/nix-appimage?ref=refs/heads/main&rev=7946addbc0d97e358a6d7aefe5e82310f0fe6b18&shallow=1' (2025-09-15)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers':
+    'github:NixOS/bundlers/7bb70086c2dad3eecae4805f4d758c80e3cba960?narHash=sha256-E6kwkFsKnU5k/QAX1aNOPfh69G6Im8/EwdRcZR4J0QE%3D' (2026-05-03)
+  → 'git+https://github.com/NixOS/bundlers?ref=refs/heads/master&rev=7bb70086c2dad3eecae4805f4d758c80e3cba960&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-appimage':
+    'github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18?narHash=sha256-jd0QwCVz4O1sHHkeaZILD/7D6oyalceEJ4EFnWCgm0k%3D' (2025-09-15)
+  → 'git+https://github.com/ralismark/nix-appimage?ref=refs/heads/main&rev=7946addbc0d97e358a6d7aefe5e82310f0fe6b18&shallow=1' (2025-09-15)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-appimage/flake-compat':
+    'github:edolstra/flake-compat/ff81ac966bb2cae68946d5ed5fc4994f96d0ffec?narHash=sha256-NeCCThCEP3eCl2l/%2B27kNNK7QrwZB1IJCrXfrbv5oqU%3D' (2024-12-04)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=ff81ac966bb2cae68946d5ed5fc4994f96d0ffec&shallow=1' (2024-12-04)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-appimage/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-appimage/flake-utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-bundle':
+    'github:nix-community/nix-bundle/eff01593f62794d458ec714090091419194ab64d?narHash=sha256-8YFhvulVX3iS4TYnKisA9zSImJeFN21G75HOUUFjzuE%3D' (2025-09-01)
+  → 'git+https://github.com/nix-community/nix-bundle?ref=refs/heads/master&rev=eff01593f62794d458ec714090091419194ab64d&shallow=1' (2025-09-01)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-bundle/utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-bundle/utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-utils':
+    'github:juliosueiras-nix/nix-utils/53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0?narHash=sha256-di1eNHQdpvvyXv6i7Z%2BS79KF7cQyhTs7AdFHp7q1e3Q%3D' (2025-04-09)
+  → 'git+https://github.com/juliosueiras-nix/nix-utils?ref=refs/heads/master&rev=53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0&shallow=1' (2025-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-utils/flake-utils':
+    'github:numtide/flake-utils/f7e004a55b120c02ecb6219596820fcd32ca8772?narHash=sha256-A8BU7bjS5GirpAUv4QA%2BQnJ4CceLHkcXdRp4xITDB0s%3D' (2021-06-16)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=f7e004a55b120c02ecb6219596820fcd32ca8772&shallow=1' (2021-06-16)
+• Updated input 'mcl-blockchain/nixos-modules/nix-bundlers/nix-utils/nixpkgs':
+    'github:nixos/nixpkgs/3788c68def67ca7949e0864c27638d484389363d?narHash=sha256-Aj20gmGBs8TG7pyaQqgbsqAQ6cB%2BTVuL18Pk3DPBxcQ%3D' (2021-08-18)
+  → 'git+https://github.com/nixos/nixpkgs?ref=refs/heads/master&rev=3788c68def67ca7949e0864c27638d484389363d&shallow=1' (2021-08-18)
+• Updated input 'mcl-blockchain/nixos-modules/nix-darwin':
+    'github:nix-darwin/nix-darwin/c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74?narHash=sha256-2cp6N3rrwnGYLTx9l6N%2BNI%2BkwrCWxvJUbj5WJhvB29A%3D' (2026-07-11)
+  → 'git+https://github.com/nix-darwin/nix-darwin?ref=refs/heads/master&rev=c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74&shallow=1' (2026-07-11)
+• Updated input 'mcl-blockchain/nixos-modules/nix-darwin-unstable':
+    'github:nix-darwin/nix-darwin/8c62fba0854ba15c8917aed18894dbccb48a3777?narHash=sha256-8wURyQMdDkGUarSTKOGdCuFfYiwa3HbzwscUfn3STDE%3D' (2026-05-03)
+  → 'git+https://github.com/nix-darwin/nix-darwin?ref=refs/heads/master&rev=8c62fba0854ba15c8917aed18894dbccb48a3777&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/nix-on-droid':
+    'github:nix-community/nix-on-droid/55b6449b4582a4ba3ce712543c973360a026db7d?narHash=sha256-4ZtlnCp4blhsjGnQIxAXDAj7nCJKy7tozoBRtklmwcU%3D' (2025-12-06)
+  → 'git+https://github.com/nix-community/nix-on-droid?ref=refs/heads/master&rev=55b6449b4582a4ba3ce712543c973360a026db7d&shallow=1' (2025-12-06)
+• Updated input 'mcl-blockchain/nixos-modules/nix-on-droid/nix-formatter-pack':
+    'github:Gerschtli/nix-formatter-pack/2de39dedd79aab14c01b9e2934842051a160ffa5?narHash=sha256-HgSTREh7VoXjGgNDwKQUYcYo13rPkltW7IitHrTPA5c%3D' (2024-01-14)
+  → 'git+https://github.com/Gerschtli/nix-formatter-pack?ref=refs/heads/master&rev=2de39dedd79aab14c01b9e2934842051a160ffa5&shallow=1' (2024-01-14)
+• Updated input 'mcl-blockchain/nixos-modules/nix-on-droid/nixpkgs-docs':
+    'github:NixOS/nixpkgs/9a333eaa80901efe01df07eade2c16d183761fa3?narHash=sha256-Q8LJaVZGJ9wo33wBafvZSzapYsjOaNjP/pOnSiKVGHY%3D' (2024-01-22)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=9a333eaa80901efe01df07eade2c16d183761fa3&shallow=1' (2024-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/nix-on-droid/nixpkgs-for-bootstrap':
+    'github:NixOS/nixpkgs/49ee0e94463abada1de470c9c07bfc12b36dcf40?narHash=sha256-WrDV0FPMVd2Sq9hkR5LNHudS3OSMmUrs90JUTN%2BMXpA%3D' (2024-07-06)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=49ee0e94463abada1de470c9c07bfc12b36dcf40&shallow=1' (2024-07-06)
+• Updated input 'mcl-blockchain/nixos-modules/nix-on-droid/nmd/scss-reset':
+    'github:andreymatin/scss-reset/0cf50e27a4e95e9bb5b1715eedf9c54dee1a5a91?narHash=sha256-muDlZJPtXDIGevSEWkicPP0HQ6VtucbkMNygpGlBEUM%3D' (2021-09-12)
+  → 'git+https://github.com/andreymatin/scss-reset?ref=refs/heads/master&rev=0cf50e27a4e95e9bb5b1715eedf9c54dee1a5a91&shallow=1' (2021-09-12)
+• Updated input 'mcl-blockchain/nixos-modules/nix-topology':
+    'github:oddlama/nix-topology/28e9dc901ff38a8fa2d24bccd5f89511d6d8324e?narHash=sha256-hh9XBz0K1ypZ%2BneezgIPCSsnWFKEq8VfV/1aUSPu3OA%3D' (2026-05-03)
+  → 'git+https://github.com/oddlama/nix-topology?ref=refs/heads/main&rev=28e9dc901ff38a8fa2d24bccd5f89511d6d8324e&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/nix2container':
+    'github:nlewo/nix2container/76be9608a7f4d6c985d28b0e7be903ae2547df3e?narHash=sha256-2lguQpLPQaxpQCJjXhmEEAfabwsAhkP29Z7fgLzHARA%3D' (2026-04-06)
+  → 'git+https://github.com/nlewo/nix2container?ref=refs/heads/master&rev=76be9608a7f4d6c985d28b0e7be903ae2547df3e&shallow=1' (2026-04-06)
+• Updated input 'mcl-blockchain/nixos-modules/nixd':
+    'github:nix-community/nixd/d37a39b1a53a5aa0e5e76cbe753b4228a0852a68?narHash=sha256-b199ksmO8NK68CIha/ZTGTy2oM%2BkZXaWS%2BQ4q54sEv8%3D' (2026-05-04)
+  → 'git+https://github.com/nix-community/nixd?ref=refs/heads/main&rev=d37a39b1a53a5aa0e5e76cbe753b4228a0852a68&shallow=1' (2026-05-04)
+• Updated input 'mcl-blockchain/nixos-modules/nixos-2505':
+    'github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d?narHash=sha256-16KkgfdYqjaeRGBaYsNrhPRRENs0qzkQVUooNHtoy2w%3D' (2026-01-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=ac62194c3917d5f474c1a844b6fd6da2db95077d&shallow=1' (2026-01-02)
+• Updated input 'mcl-blockchain/nixos-modules/nixos-2605':
+    'github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168?narHash=sha256-qMSsgG%2B9tIdx282dMqGuJAUK3t6F36clM6efd0rXfes%3D' (2026-10-06)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=b25309931cfda5f0b8805f462a29897eeae50168&shallow=1' (2026-10-06)
+• Updated input 'mcl-blockchain/nixos-modules/nixos-anywhere':
+    'github:numtide/nixos-anywhere/92f82c5196a5f8588be4967e535c4cfd35e85902?narHash=sha256-D%2BRQ%2BDaIC/GVwv5lUs7e8jSmh8aPc77Kg/gRjaS25Zk%3D' (2026-02-01)
+  → 'git+https://github.com/numtide/nixos-anywhere?ref=refs/heads/main&rev=92f82c5196a5f8588be4967e535c4cfd35e85902&shallow=1' (2026-02-01)
+• Updated input 'mcl-blockchain/nixos-modules/nixos-anywhere/nix-vm-test':
+    'github:Enzime/nix-vm-test/58c15f78947b431d6c206e0966500c7e9139bd2f?narHash=sha256-R6qzhu%2BYJolxE2vUsPQWWwUKMbAG5nXX3pBtg8BNX38%3D' (2026-01-22)
+  → 'git+https://github.com/Enzime/nix-vm-test?ref=refs/heads/main&rev=58c15f78947b431d6c206e0966500c7e9139bd2f&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/nixos-images':
+    'github:nix-community/nixos-images/10f08bc246d2be8fb588b6f1d30fcb073814432a?narHash=sha256-Y1R0dyeXjWROODY78DCRmOpieb00xdCpM3tTg3WlADI%3D' (2026-05-07)
+  → 'git+https://github.com/nix-community/nixos-images?ref=refs/heads/main&rev=10f08bc246d2be8fb588b6f1d30fcb073814432a&shallow=1' (2026-05-07)
+• Updated input 'mcl-blockchain/nixos-modules/nixpkgs-unstable':
+    'github:NixOS/nixpkgs/549bd84d6279f9852cae6225e372cc67fb91a4c1?narHash=sha256-hGdgeU2Nk87RAuZyYjyDjFL6LK7dAZN5RE9%2BhrDTkDU%3D' (2026-05-05)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=549bd84d6279f9852cae6225e372cc67fb91a4c1&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild':
+    'github:metacraft-labs/reprobuild/d6f04a28436028fc7847d57a953e14bac66756df?narHash=sha256-JW74g8Y1emaL4/idh6GDihqDPnCF68%2B19Awftqu4VxU%3D' (2026-11-02)
+  → 'git+https://github.com/metacraft-labs/reprobuild?ref=refs/heads/dev&rev=d6f04a28436028fc7847d57a953e14bac66756df&shallow=1' (2026-11-02)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers':
+    'github:NixOS/bundlers/7bb70086c2dad3eecae4805f4d758c80e3cba960?narHash=sha256-E6kwkFsKnU5k/QAX1aNOPfh69G6Im8/EwdRcZR4J0QE%3D' (2026-05-03)
+  → 'git+https://github.com/NixOS/bundlers?ref=refs/heads/master&rev=7bb70086c2dad3eecae4805f4d758c80e3cba960&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-appimage':
+    'github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18?narHash=sha256-jd0QwCVz4O1sHHkeaZILD/7D6oyalceEJ4EFnWCgm0k%3D' (2025-09-15)
+  → 'git+https://github.com/ralismark/nix-appimage?ref=refs/heads/main&rev=7946addbc0d97e358a6d7aefe5e82310f0fe6b18&shallow=1' (2025-09-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-appimage/flake-compat':
+    'github:edolstra/flake-compat/ff81ac966bb2cae68946d5ed5fc4994f96d0ffec?narHash=sha256-NeCCThCEP3eCl2l/%2B27kNNK7QrwZB1IJCrXfrbv5oqU%3D' (2024-12-04)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=ff81ac966bb2cae68946d5ed5fc4994f96d0ffec&shallow=1' (2024-12-04)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-appimage/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-appimage/flake-utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-bundle':
+    'github:nix-community/nix-bundle/eff01593f62794d458ec714090091419194ab64d?narHash=sha256-8YFhvulVX3iS4TYnKisA9zSImJeFN21G75HOUUFjzuE%3D' (2025-09-01)
+  → 'git+https://github.com/nix-community/nix-bundle?ref=refs/heads/master&rev=eff01593f62794d458ec714090091419194ab64d&shallow=1' (2025-09-01)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-bundle/utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-bundle/utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-utils':
+    'github:juliosueiras-nix/nix-utils/53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0?narHash=sha256-di1eNHQdpvvyXv6i7Z%2BS79KF7cQyhTs7AdFHp7q1e3Q%3D' (2025-04-09)
+  → 'git+https://github.com/juliosueiras-nix/nix-utils?ref=refs/heads/master&rev=53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0&shallow=1' (2025-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-utils/flake-utils':
+    'github:numtide/flake-utils/f7e004a55b120c02ecb6219596820fcd32ca8772?narHash=sha256-A8BU7bjS5GirpAUv4QA%2BQnJ4CceLHkcXdRp4xITDB0s%3D' (2021-06-16)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=f7e004a55b120c02ecb6219596820fcd32ca8772&shallow=1' (2021-06-16)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/bundlers/nix-utils/nixpkgs':
+    'github:nixos/nixpkgs/3788c68def67ca7949e0864c27638d484389363d?narHash=sha256-Aj20gmGBs8TG7pyaQqgbsqAQ6cB%2BTVuL18Pk3DPBxcQ%3D' (2021-08-18)
+  → 'git+https://github.com/nixos/nixpkgs?ref=refs/heads/master&rev=3788c68def67ca7949e0864c27638d484389363d&shallow=1' (2021-08-18)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/codetracer-src':
+    'github:metacraft-labs/codetracer/008950fa91fdd68a44f77f9c454eff5b7bf139fa?narHash=sha256-zoUpXtJicwLQjvG/CiGlFkC6BucIOsV7OKpOFflXTuA%3D' (2026-10-28)
+  → 'git+https://github.com/metacraft-labs/codetracer?ref=refs/heads/stable&rev=008950fa91fdd68a44f77f9c454eff5b7bf139fa&shallow=1' (2026-10-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/ct-trace-format-src':
+    'github:metacraft-labs/codetracer-trace-format-nim/31be9a10007c007af429951616c13bc275587c76?narHash=sha256-xEqzwMISwpA/JwzhSKK%2BTRU67Dj/F7Z8rSwOoYj/Cv4%3D' (2026-10-28)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=31be9a10007c007af429951616c13bc275587c76&shallow=1' (2026-10-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/io-mon-src':
+    'github:metacraft-labs/io-mon/e05beda08343b04b3d53f008ebcd0fe7bd27d8b1?narHash=sha256-GmuldVzusLd3VQB8IFNz1tptxb555r1At2%2BCCaKDFL8%3D' (2026-10-30)
+  → 'git+https://github.com/metacraft-labs/io-mon?ref=refs/heads/stable&rev=e05beda08343b04b3d53f008ebcd0fe7bd27d8b1&shallow=1' (2026-10-30)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-checksums-src':
+    'github:nim-lang/checksums/0b8e46379c5bc1bf73d8b3011908389c60fb9b98?narHash=sha256-xC11sD13OTMMUY4F5CrF1XxKSigLtIPt2XQCcQOFNdM%3D' (2025-09-09)
+  → 'git+https://github.com/nim-lang/checksums?ref=refs/heads/master&rev=0b8e46379c5bc1bf73d8b3011908389c60fb9b98&shallow=1' (2025-09-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-csources-src':
+    'github:nim-lang/csources_v3/eeab3ac46e93f10efda8e58c4db02b9438319d71?narHash=sha256-pTcm2y%2BHDOuTol8DyoJMOMHsUA6QrgwGdfcOu1NX4PU%3D' (2025-11-09)
+  → 'git+https://github.com/nim-lang/csources_v3?ref=refs/heads/master&rev=eeab3ac46e93f10efda8e58c4db02b9438319d71&shallow=1' (2025-11-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-nimony-src':
+    'github:nim-lang/nimony/bbfb21529845567c55b67d176354daef0e7d6c29?narHash=sha256-x7dvzyVW%2BfA5QkDVrjpnjQB/A3lYekO8HqczrVBUxG8%3D' (2026-03-23)
+  → 'git+https://github.com/nim-lang/nimony?ref=refs/heads/master&rev=bbfb21529845567c55b67d176354daef0e7d6c29&shallow=1' (2026-03-23)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-results-src':
+    'github:metacraft-labs/nim-result/df8113dda4c2d74d460a8fa98252b0b771bf1f27?narHash=sha256-KbNqt0FMuzDF4X%2BXM6JEaZJBypLDnvVPpnBpE7Sq6sA%3D' (2024-12-07)
+  → 'git+https://github.com/metacraft-labs/nim-result?ref=refs/heads/master&rev=df8113dda4c2d74d460a8fa98252b0b771bf1f27&shallow=1' (2024-12-07)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-shm-gset-src':
+    'github:metacraft-labs/nim-shm-gset/6333cc915689559b00f81371734783c2e894ca45?narHash=sha256-DHLmzNF3ECzivASL9sfAddPRp1P8CkBhbouD9Y6kXWk%3D' (2026-10-30)
+  → 'git+https://github.com/metacraft-labs/nim-shm-gset?ref=refs/heads/stable&rev=6333cc915689559b00f81371734783c2e894ca45&shallow=1' (2026-10-30)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-shm-queue-src':
+    'github:metacraft-labs/nim-shm-queue/84fd76b174d4868e703ba3d599668ee340e0b6ea?narHash=sha256-ph1AMDJSXCDuvC4JH6NxSU7yXEFYz4UjJ1zW%2BTj19EA%3D' (2026-10-30)
+  → 'git+https://github.com/metacraft-labs/nim-shm-queue?ref=refs/heads/dev&rev=84fd76b174d4868e703ba3d599668ee340e0b6ea&shallow=1' (2026-10-30)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-stackable-hooks-src':
+    'github:metacraft-labs/nim-stackable-hooks/75334780682e70b1adb58bf813d869e7f5df63f5?narHash=sha256-3RJlICnd6npijpbB0ZnMUmPkYeKQBGFBQoamkuEg8xI%3D' (2026-10-30)
+  → 'git+https://github.com/metacraft-labs/nim-stackable-hooks?ref=refs/heads/stable&rev=75334780682e70b1adb58bf813d869e7f5df63f5&shallow=1' (2026-10-30)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nim-stew-src':
+    'github:status-im/nim-stew/83eb1157963b7f49351dbdd858355fa990bbe23c?narHash=sha256-KcxneFNUxFRcJGgOIRIcMDPy/Z9JelKpvDSfhnkQ6IA%3D' (2026-06-12)
+  → 'git+https://github.com/status-im/nim-stew?ref=refs/heads/master&rev=83eb1157963b7f49351dbdd858355fa990bbe23c&shallow=1' (2026-06-12)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nimcrypto-src':
+    'github:cheatfate/nimcrypto/69eec0375dd146aede41f920c702c531bfe89c6b?narHash=sha256-Z6oaGzRiai/hLdudDb/VP6euoiEKG6T4sivucfmdFyM%3D' (2025-02-15)
+  → 'git+https://github.com/cheatfate/nimcrypto?ref=refs/heads/master&rev=69eec0375dd146aede41f920c702c531bfe89c6b&shallow=1' (2025-02-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules':
+    'github:metacraft-labs/devops-modules/8fc6d8309512676b9e1ec552b694df2620a26171'
+  → 'git+https://github.com/metacraft-labs/devops-modules?ref=refs/heads/dev&rev=8fc6d8309512676b9e1ec552b694df2620a26171&shallow=1' (2026-10-20)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/agenix':
+    'github:ryantm/agenix/b027ee29d959fda4b60b57566d64c98a202e0feb?narHash=sha256-9VnK6Oqai65puVJ4WYtCTvlJeXxMzAp/69HhQuTdl/I%3D' (2026-02-04)
+  → 'git+https://github.com/ryantm/agenix?ref=refs/heads/main&rev=b027ee29d959fda4b60b57566d64c98a202e0feb&shallow=1' (2026-02-04)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/cachix':
+    'github:cachix/cachix/e2cf0e207cb60617a6acfda631ae53266e167260?narHash=sha256-pJGka1jWBVuKW06N4KnS2DAi5AhBMzPGWFf4B5CFIfo%3D' (2026-05-01)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=e2cf0e207cb60617a6acfda631ae53266e167260&shallow=1' (2026-05-01)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/crane':
+    'github:ipetkov/crane/6d015ea29630b7ad2402841386da2cb617a470a7?narHash=sha256-cM/AuKy5tMhwOOQIbha8ZRRMHVfNf7cv2aljIw%2BqoCg%3D' (2026-05-06)
+  → 'git+https://github.com/ipetkov/crane?ref=refs/heads/master&rev=6d015ea29630b7ad2402841386da2cb617a470a7&shallow=1' (2026-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv':
+    'github:cachix/devenv/23120f1b923e80a27facbeb59433688772e854ab?narHash=sha256-q/E8JCHXLp7%2BT/SfSR3vN9KjDtCi5lB0xdgh4LcEOJc%3D' (2026-05-08)
+  → 'git+https://github.com/cachix/devenv?ref=refs/heads/main&rev=23120f1b923e80a27facbeb59433688772e854ab&shallow=1' (2026-05-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix':
+    'github:rossng/crate2nix/ba5dd398e31ee422fbe021767eb83b0650303a6e?narHash=sha256-8s28pzmQ6TOIUzznwFibtW1CMieMUl1rYJIxoQYor58%3D' (2026-02-27)
+  → 'git+https://github.com/rossng/crate2nix?ref=refs/heads/master&rev=ba5dd398e31ee422fbe021767eb83b0650303a6e&shallow=1' (2026-02-27)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/cachix':
+    'github:cachix/cachix/894c649f0daaa38bbcfb21de64be47dfa7cd0ec9?narHash=sha256-WaTs0t1CxhgxbIuvQ97OFhDTVUGd1HA%2BKzLZUZBhe0s%3D' (2026-01-06)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=894c649f0daaa38bbcfb21de64be47dfa7cd0ec9&shallow=1' (2026-01-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/cachix/git-hooks':
+    'github:cachix/git-hooks.nix/2d6f58930fbcd82f6f9fd59fb6d13e37684ca529?narHash=sha256-%2BZDU2d%2BvzWkEJiqprvV5PR26DVFN2vgddwG5SnPZcUM%3D' (2025-12-10)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=2d6f58930fbcd82f6f9fd59fb6d13e37684ca529&shallow=1' (2025-12-10)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/cachix/git-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/cachix/nixpkgs':
+    'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D' (2025-12-08)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1' (2025-12-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable':
+    'github:nix-community/crate2nix/7c33e664668faecf7655fa53861d7a80c9e464a2?narHash=sha256-SUuruvw1/moNzCZosHaa60QMTL%2BL9huWdsCBN6XZIic%3D' (2026-01-28)
+  → 'git+https://github.com/nix-community/crate2nix?ref=refs/heads/master&rev=7c33e664668faecf7655fa53861d7a80c9e464a2&shallow=1' (2026-01-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix':
+    'github:cachix/cachix/894c649f0daaa38bbcfb21de64be47dfa7cd0ec9?narHash=sha256-WaTs0t1CxhgxbIuvQ97OFhDTVUGd1HA%2BKzLZUZBhe0s%3D' (2026-01-06)
+  → 'git+https://github.com/cachix/cachix?ref=refs/heads/master&rev=894c649f0daaa38bbcfb21de64be47dfa7cd0ec9&shallow=1' (2026-01-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/git-hooks':
+    'github:cachix/git-hooks.nix/2d6f58930fbcd82f6f9fd59fb6d13e37684ca529?narHash=sha256-%2BZDU2d%2BvzWkEJiqprvV5PR26DVFN2vgddwG5SnPZcUM%3D' (2025-12-10)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=2d6f58930fbcd82f6f9fd59fb6d13e37684ca529&shallow=1' (2025-12-10)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/git-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/cachix/nixpkgs':
+    'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D' (2025-12-08)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1' (2025-12-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/flake-parts':
+    'github:hercules-ci/flake-parts/80daad04eddbbf5a4d883996a73f3f542fa437ac?narHash=sha256-PVvu7OqHBGWN16zSi6tEmPwwHQ4rLPU9Plvs8/1TUBY%3D' (2026-01-11)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=80daad04eddbbf5a4d883996a73f3f542fa437ac&shallow=1' (2026-01-11)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/nix-test-runner':
+    'github:stoeffel/nix-test-runner/c45d45b11ecef3eb9d834c3b6304c05c49b06ca2?narHash=sha256-FKJykltAN/g3eIceJl4SfDnnyuH2jHImhMrXS2KvGIs%3D' (2020-05-06)
+  → 'git+https://github.com/stoeffel/nix-test-runner?ref=refs/heads/master&rev=c45d45b11ecef3eb9d834c3b6304c05c49b06ca2&shallow=1' (2020-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/nixpkgs':
+    'github:NixOS/nixpkgs/13b0f9e6ac78abbbb736c635d87845c4f4bee51b?narHash=sha256-Gf1dFYgD344WZ3q0LPlRoWaNdNQq8kSBDLEWulRQSEs%3D' (2026-01-26)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=13b0f9e6ac78abbbb736c635d87845c4f4bee51b&shallow=1' (2026-01-26)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/pre-commit-hooks':
+    'github:cachix/pre-commit-hooks.nix/a1ef738813b15cf8ec759bdff5761b027e3e1d23?narHash=sha256-Efs3VUPelRduf3PpfPP2ovEB4CXT7vHf8W%2Bxc49RL/U%3D' (2026-01-22)
+  → 'git+https://github.com/cachix/pre-commit-hooks.nix?ref=refs/heads/master&rev=a1ef738813b15cf8ec759bdff5761b027e3e1d23&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/crate2nix_stable/pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/flake-parts':
+    'github:hercules-ci/flake-parts/80daad04eddbbf5a4d883996a73f3f542fa437ac?narHash=sha256-PVvu7OqHBGWN16zSi6tEmPwwHQ4rLPU9Plvs8/1TUBY%3D' (2026-01-11)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=80daad04eddbbf5a4d883996a73f3f542fa437ac&shallow=1' (2026-01-11)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/nix-test-runner':
+    'github:stoeffel/nix-test-runner/c45d45b11ecef3eb9d834c3b6304c05c49b06ca2?narHash=sha256-FKJykltAN/g3eIceJl4SfDnnyuH2jHImhMrXS2KvGIs%3D' (2020-05-06)
+  → 'git+https://github.com/stoeffel/nix-test-runner?ref=refs/heads/master&rev=c45d45b11ecef3eb9d834c3b6304c05c49b06ca2&shallow=1' (2020-05-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/pre-commit-hooks':
+    'github:cachix/pre-commit-hooks.nix/a1ef738813b15cf8ec759bdff5761b027e3e1d23?narHash=sha256-Efs3VUPelRduf3PpfPP2ovEB4CXT7vHf8W%2Bxc49RL/U%3D' (2026-01-22)
+  → 'git+https://github.com/cachix/pre-commit-hooks.nix?ref=refs/heads/master&rev=a1ef738813b15cf8ec759bdff5761b027e3e1d23&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/crate2nix/pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty':
+    'github:ghostty-org/ghostty/1547dd667ab6d1f4ebcdc7282adc54c95752ee67?narHash=sha256-dZFc%2B8az7BUIs8%2Bv45XqNnY5G6oXEwVfVVHZQuATSGQ%3D' (2026-05-03)
+  → 'git+https://github.com/ghostty-org/ghostty?ref=refs/heads/main&rev=1547dd667ab6d1f4ebcdc7282adc54c95752ee67&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/flake-compat':
+    'github:edolstra/flake-compat/f387cd2afec9419c8ee37694406ca490c3f34ee5?narHash=sha256-XKUZz9zewJNUj46b4AJdiRZJAvSZ0Dqj2BNfXvFlJC4%3D' (2025-10-27)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=f387cd2afec9419c8ee37694406ca490c3f34ee5&shallow=1' (2025-10-27)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/home-manager':
+    'github:nix-community/home-manager/b1f916ba052341edc1f80d4b2399f1092a4873ca?narHash=sha256-Ucci8mu8QfxwzyfER2DQDbvW9t1BnTUJhBmY7ybralo%3D' (2026-02-08)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=b1f916ba052341edc1f80d4b2399f1092a4873ca&shallow=1' (2026-02-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zig':
+    'github:mitchellh/zig-overlay/14fe971844e841297ddd2ce9783d6892b467af39?narHash=sha256-G6B7Q4TXn7MZ1mB%2Bf9rymjsYF5PLWoSvmbxijb/99bw%3D' (2026-04-21)
+  → 'git+https://github.com/mitchellh/zig-overlay?ref=refs/heads/main&rev=14fe971844e841297ddd2ce9783d6892b467af39&shallow=1' (2026-04-21)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zon2nix':
+    'github:jcollie/zon2nix/a5a1d412ad1ab6305511997bbc92b3a9dd6cb784?narHash=sha256-eLxQaD0wc96Neqkln8wHS0rNq/chPODifFkhwrwilEU%3D' (2026-04-27)
+  → 'git+https://github.com/jcollie/zon2nix?ref=refs/heads/main&rev=a5a1d412ad1ab6305511997bbc92b3a9dd6cb784&shallow=1' (2026-04-27)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zon2nix/zig':
+    'git+https://codeberg.org/jcollie/zig-overlay.git?ref=refs/heads/main&rev=2c781c0609ecda600ab98f98cca417bbd981bd53' (2026-04-26)
+  → 'git+https://codeberg.org/jcollie/zig-overlay.git?ref=refs/heads/main&rev=de8d4a05df61a8081324f9f44fb63f7175808c80' (2026-12-05)
+• Added input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zon2nix/zig/zon2nix':
+    'github:jcollie/zon2nix/8e91c0d44aa49d0ac415f7e3046662e9aa754335?narHash=sha256-Eo3hR521Yc2Gsqw7m/aqd5sn3/qi0XoSpJBIPPIYKkg%3D' (2026-09-28)
+• Added input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zon2nix/zig/zon2nix/nixpkgs':
+    follows 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/ghostty/zon2nix/zig/nixpkgs'
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/nix':
+    'github:cachix/nix/42d4b7de21c15f28c568410f4383fa06a8458a40?narHash=sha256-g2KEBuHpc3a56c%2BjPcg0%2Bw6LSuIj6f%2BzzdztLCOyIhc%3D' (2026-04-18)
+  → 'git+https://github.com/cachix/nix?ref=refs/heads/master&rev=42d4b7de21c15f28c568410f4383fa06a8458a40&shallow=1' (2026-04-18)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/nixd':
+    'github:nix-community/nixd/6bf30951a3dc407a798d30db427e3f96ac9b39f5?narHash=sha256-BhY3D5DhpDnnUcaY%2BAL/cpyYX%2BOIjQgnAkbPLZ08C38%3D' (2026-04-28)
+  → 'git+https://github.com/nix-community/nixd?ref=refs/heads/main&rev=6bf30951a3dc407a798d30db427e3f96ac9b39f5&shallow=1' (2026-04-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/nixd/treefmt-nix':
+    'github:numtide/treefmt-nix/790751ff7fd3801feeaf96d7dc416a8d581265ba?narHash=sha256-pc20NRoMdiar8oPQceQT47UUZMBTiMdUuWrYu2obUP0%3D' (2026-04-08)
+  → 'git+https://github.com/numtide/treefmt-nix?ref=refs/heads/main&rev=790751ff7fd3801feeaf96d7dc416a8d581265ba&shallow=1' (2026-04-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devenv/rust-overlay':
+    'github:oxalica/rust-overlay/dbba5f888c82ef3ce594c451c33ac2474eb80847?narHash=sha256-Lqv9MZO0XAGcMbXJU%2BULBSMD41Pf391uJehylUQKe7Y%3D' (2026-05-03)
+  → 'git+https://github.com/oxalica/rust-overlay?ref=refs/heads/master&rev=dbba5f888c82ef3ce594c451c33ac2474eb80847&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/devshell':
+    'github:numtide/devshell/255a2b1725a20d060f566e4755dbf571bbbb5f76?narHash=sha256-460jc0%2BCZfyaO8%2Bw8JNtlClB2n4ui1RbHfPTLkpwhU8%3D' (2026-01-19)
+  → 'git+https://github.com/numtide/devshell?ref=refs/heads/main&rev=255a2b1725a20d060f566e4755dbf571bbbb5f76&shallow=1' (2026-01-19)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/disko':
+    'github:nix-community/disko/63b4e7e6cf75307c1d26ac3762b886b5b0247267?narHash=sha256-8GzXDOXckDWwST8TY5DbwYFjdvQLlP7K9CLSVx6iTTo%3D' (2026-05-02)
+  → 'git+https://github.com/nix-community/disko?ref=refs/heads/master&rev=63b4e7e6cf75307c1d26ac3762b886b5b0247267&shallow=1' (2026-05-02)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/dlang-nix':
+    'github:PetarKirov/dlang.nix/24fb2dc3c7fc8bcabbdf1a96035a5d9acfaef31e?narHash=sha256-vBrB1dXAjdzn3Pv6TdFU4S3fNm455zEt5FPGlK9ImX8%3D' (2026-06-27)
+  → 'git+https://github.com/PetarKirov/dlang.nix?ref=refs/heads/main&rev=24fb2dc3c7fc8bcabbdf1a96035a5d9acfaef31e&shallow=1' (2026-06-27)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/dlang-nix/nixpkgs':
+    'github:NixOS/nixpkgs/d8fe5e6c92d0d190646fb9f1056741a229980089?narHash=sha256-iMUFArF0WCatKK6RzfUJknjem0H9m4KgorO/p3Dopkk%3D' (2024-03-29)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=d8fe5e6c92d0d190646fb9f1056741a229980089&shallow=1' (2024-03-29)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/ethereum-nix':
+    'github:metacraft-labs/ethereum.nix/a1987c63f20a4b6c45ce3e8b5d5cd22fffb6d4ba?narHash=sha256-LgxXAiQpvNUuo9o00Dlds2Lr4bJ4lVXpE/awddJZ224%3D' (2025-11-06)
+  → 'git+https://github.com/metacraft-labs/ethereum.nix?ref=refs/heads/dev&rev=a1987c63f20a4b6c45ce3e8b5d5cd22fffb6d4ba&shallow=1' (2025-11-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/ethereum-nix/foundry-nix':
+    'github:shazow/foundry.nix/47ba6d3b02bf3faaa857d3572df82ff186d5279a?narHash=sha256-FuxbXLDArxD1NeRR8zNnsb8Xww5/%2BqdMwzN1m8Kow/M%3D' (2025-10-04)
+  → 'git+https://github.com/shazow/foundry.nix?ref=refs/heads/main&rev=47ba6d3b02bf3faaa857d3572df82ff186d5279a&shallow=1' (2025-10-04)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/fenix':
+    'github:nix-community/fenix/f54d645218048a7abe226983a922cdaca63cd845?narHash=sha256-a8p3JMunVzj0o86V9CNTyEFw7z4105QWl%2BbEz6Du8Jw%3D' (2026-05-09)
+  → 'git+https://github.com/nix-community/fenix?ref=refs/heads/main&rev=f54d645218048a7abe226983a922cdaca63cd845&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/fenix/rust-analyzer-src':
+    'github:rust-lang/rust-analyzer/73ca1d4ef136e2367627d698f00db94882b49440?narHash=sha256-RUZuOfzouSaK/VjcOCU/P5Nb3EhpM8qGnIcHWIIo4Sw%3D' (2026-05-08)
+  → 'git+https://github.com/rust-lang/rust-analyzer?ref=refs/heads/master&rev=73ca1d4ef136e2367627d698f00db94882b49440&shallow=1' (2026-05-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/flake-compat':
+    'github:edolstra/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/flake-parts':
+    'github:hercules-ci/flake-parts/0678d8986be1661af6bb555f3489f2fdfc31f6ff?narHash=sha256-qIoWPDs%2B0/8JecyYgE3gpKQxW/4bLW/gp45vow9ioCQ%3D' (2026-05-05)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=0678d8986be1661af6bb555f3489f2fdfc31f6ff&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/flake-utils-plus':
+    'github:gytis-ivaskevicius/flake-utils-plus/afcb15b845e74ac5e998358709b2b5fe42a948d1?narHash=sha256-4WNeriUToshQ/L5J%2BdTSWC5OJIwT39SEP7V7oylndi8%3D' (2025-02-03)
+  → 'git+https://github.com/gytis-ivaskevicius/flake-utils-plus?ref=refs/heads/master&rev=afcb15b845e74ac5e998358709b2b5fe42a948d1&shallow=1' (2025-02-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/git-hooks-nix':
+    'github:cachix/git-hooks.nix/3cfd774b0a530725a077e17354fbdb87ea1c4aad?narHash=sha256-PcRvlWayisPSjd0UcRQbhG8Oqw78AcPE6x872cPRHN8%3D' (2026-04-21)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=3cfd774b0a530725a077e17354fbdb87ea1c4aad&shallow=1' (2026-04-21)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/git-hooks-nix/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/hercules-ci-effects':
+    'github:hercules-ci/hercules-ci-effects/e2456ee419f9d75f8382e3d6c5af4690b316a5a8?narHash=sha256-wA%2BONiwbvQIy7ERJx/ruhV7y5xku6XKstXCII5bIbdI%3D' (2026-04-19)
+  → 'git+https://github.com/hercules-ci/hercules-ci-effects?ref=refs/heads/master&rev=e2456ee419f9d75f8382e3d6c5af4690b316a5a8&shallow=1' (2026-04-19)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/home-manager':
+    'github:nix-community/home-manager/32904dfe1cf86039f3c8c9f41f94e1cfd76dbb34?narHash=sha256-yNYK2pdk3bCtJrpblrNYA6hZKdybWUeyTtx74%2BOEJFo%3D' (2026-10-14)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=32904dfe1cf86039f3c8c9f41f94e1cfd76dbb34&shallow=1' (2026-10-14)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/home-manager-unstable':
+    'github:nix-community/home-manager/2f419037039a152448c5f4ae9494154753d1b399?narHash=sha256-ImoT/wqmgMImf2dAC%2BE0MverAdA4QXsedOeES9B7Ezw%3D' (2026-05-09)
+  → 'git+https://github.com/nix-community/home-manager?ref=refs/heads/master&rev=2f419037039a152448c5f4ae9494154753d1b399&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/llm-agents':
+    'github:numtide/llm-agents.nix/23c09efecabc16a77465f427704bbdbe6638118e?narHash=sha256-2EH8Y8LiLrFAaetMWFtx8twxi4WqKTeoKKoVlWo7Z/Q%3D' (2026-05-09)
+  → 'git+https://github.com/numtide/llm-agents.nix?ref=refs/heads/main&rev=23c09efecabc16a77465f427704bbdbe6638118e&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/llm-agents/blueprint':
+    'github:numtide/blueprint/56131e8628f173d24a27f6d27c0215eff57e40dd?narHash=sha256-Dt9t1TGRmJFc0xVYhttNBD6QsAgHOHCArqGa0AyjrJY%3D' (2026-04-15)
+  → 'git+https://github.com/numtide/blueprint?ref=refs/heads/main&rev=56131e8628f173d24a27f6d27c0215eff57e40dd&shallow=1' (2026-04-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/llm-agents/bun2nix':
+    'github:nix-community/bun2nix/e659e1cc4b8e1b21d0aa85f1c481f9db61ecfa98?narHash=sha256-1xW7cRZNsFNPQD%2BcE0fwnLVStnDth0HSoASEIFeT7uI%3D' (2026-04-28)
+  → 'git+https://github.com/nix-community/bun2nix?ref=refs/heads/master&rev=e659e1cc4b8e1b21d0aa85f1c481f9db61ecfa98&shallow=1' (2026-04-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/llm-agents/flake-parts':
+    'github:hercules-ci/flake-parts/0678d8986be1661af6bb555f3489f2fdfc31f6ff?narHash=sha256-qIoWPDs%2B0/8JecyYgE3gpKQxW/4bLW/gp45vow9ioCQ%3D' (2026-05-05)
+  → 'git+https://github.com/hercules-ci/flake-parts?ref=refs/heads/main&rev=0678d8986be1661af6bb555f3489f2fdfc31f6ff&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/llm-agents/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/microvm':
+    'github:astro/microvm.nix/9ddb425679d44e6e1e5cd5df9db0c42ed99df4a4?narHash=sha256-zfYJAAVau1dDlVo8PfA0oQFVwvRjpp8Zz%2BT61%2BywogI%3D' (2026-05-09)
+  → 'git+https://github.com/astro/microvm.nix?ref=refs/heads/main&rev=9ddb425679d44e6e1e5cd5df9db0c42ed99df4a4&shallow=1' (2026-05-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-appimage':
+    'github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18?narHash=sha256-jd0QwCVz4O1sHHkeaZILD/7D6oyalceEJ4EFnWCgm0k%3D' (2025-09-15)
+  → 'git+https://github.com/ralismark/nix-appimage?ref=refs/heads/main&rev=7946addbc0d97e358a6d7aefe5e82310f0fe6b18&shallow=1' (2025-09-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers':
+    'github:NixOS/bundlers/7bb70086c2dad3eecae4805f4d758c80e3cba960?narHash=sha256-E6kwkFsKnU5k/QAX1aNOPfh69G6Im8/EwdRcZR4J0QE%3D' (2026-05-03)
+  → 'git+https://github.com/NixOS/bundlers?ref=refs/heads/master&rev=7bb70086c2dad3eecae4805f4d758c80e3cba960&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-appimage':
+    'github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18?narHash=sha256-jd0QwCVz4O1sHHkeaZILD/7D6oyalceEJ4EFnWCgm0k%3D' (2025-09-15)
+  → 'git+https://github.com/ralismark/nix-appimage?ref=refs/heads/main&rev=7946addbc0d97e358a6d7aefe5e82310f0fe6b18&shallow=1' (2025-09-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-appimage/flake-compat':
+    'github:edolstra/flake-compat/ff81ac966bb2cae68946d5ed5fc4994f96d0ffec?narHash=sha256-NeCCThCEP3eCl2l/%2B27kNNK7QrwZB1IJCrXfrbv5oqU%3D' (2024-12-04)
+  → 'git+https://github.com/edolstra/flake-compat?ref=refs/heads/master&rev=ff81ac966bb2cae68946d5ed5fc4994f96d0ffec&shallow=1' (2024-12-04)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-appimage/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-appimage/flake-utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-bundle':
+    'github:nix-community/nix-bundle/eff01593f62794d458ec714090091419194ab64d?narHash=sha256-8YFhvulVX3iS4TYnKisA9zSImJeFN21G75HOUUFjzuE%3D' (2025-09-01)
+  → 'git+https://github.com/nix-community/nix-bundle?ref=refs/heads/master&rev=eff01593f62794d458ec714090091419194ab64d&shallow=1' (2025-09-01)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-bundle/utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-bundle/utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-utils':
+    'github:juliosueiras-nix/nix-utils/53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0?narHash=sha256-di1eNHQdpvvyXv6i7Z%2BS79KF7cQyhTs7AdFHp7q1e3Q%3D' (2025-04-09)
+  → 'git+https://github.com/juliosueiras-nix/nix-utils?ref=refs/heads/master&rev=53282197ad090c8cf47c96e99bf6c6c3b2cdc7c0&shallow=1' (2025-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-utils/flake-utils':
+    'github:numtide/flake-utils/f7e004a55b120c02ecb6219596820fcd32ca8772?narHash=sha256-A8BU7bjS5GirpAUv4QA%2BQnJ4CceLHkcXdRp4xITDB0s%3D' (2021-06-16)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=f7e004a55b120c02ecb6219596820fcd32ca8772&shallow=1' (2021-06-16)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-bundlers/nix-utils/nixpkgs':
+    'github:nixos/nixpkgs/3788c68def67ca7949e0864c27638d484389363d?narHash=sha256-Aj20gmGBs8TG7pyaQqgbsqAQ6cB%2BTVuL18Pk3DPBxcQ%3D' (2021-08-18)
+  → 'git+https://github.com/nixos/nixpkgs?ref=refs/heads/master&rev=3788c68def67ca7949e0864c27638d484389363d&shallow=1' (2021-08-18)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-darwin':
+    'github:nix-darwin/nix-darwin/c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74?narHash=sha256-2cp6N3rrwnGYLTx9l6N%2BNI%2BkwrCWxvJUbj5WJhvB29A%3D' (2026-07-11)
+  → 'git+https://github.com/nix-darwin/nix-darwin?ref=refs/heads/master&rev=c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74&shallow=1' (2026-07-11)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-darwin-unstable':
+    'github:nix-darwin/nix-darwin/8c62fba0854ba15c8917aed18894dbccb48a3777?narHash=sha256-8wURyQMdDkGUarSTKOGdCuFfYiwa3HbzwscUfn3STDE%3D' (2026-05-03)
+  → 'git+https://github.com/nix-darwin/nix-darwin?ref=refs/heads/master&rev=8c62fba0854ba15c8917aed18894dbccb48a3777&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-on-droid':
+    'github:nix-community/nix-on-droid/55b6449b4582a4ba3ce712543c973360a026db7d?narHash=sha256-4ZtlnCp4blhsjGnQIxAXDAj7nCJKy7tozoBRtklmwcU%3D' (2025-12-06)
+  → 'git+https://github.com/nix-community/nix-on-droid?ref=refs/heads/master&rev=55b6449b4582a4ba3ce712543c973360a026db7d&shallow=1' (2025-12-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-on-droid/nix-formatter-pack':
+    'github:Gerschtli/nix-formatter-pack/2de39dedd79aab14c01b9e2934842051a160ffa5?narHash=sha256-HgSTREh7VoXjGgNDwKQUYcYo13rPkltW7IitHrTPA5c%3D' (2024-01-14)
+  → 'git+https://github.com/Gerschtli/nix-formatter-pack?ref=refs/heads/master&rev=2de39dedd79aab14c01b9e2934842051a160ffa5&shallow=1' (2024-01-14)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-on-droid/nixpkgs-docs':
+    'github:NixOS/nixpkgs/9a333eaa80901efe01df07eade2c16d183761fa3?narHash=sha256-Q8LJaVZGJ9wo33wBafvZSzapYsjOaNjP/pOnSiKVGHY%3D' (2024-01-22)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=9a333eaa80901efe01df07eade2c16d183761fa3&shallow=1' (2024-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-on-droid/nixpkgs-for-bootstrap':
+    'github:NixOS/nixpkgs/49ee0e94463abada1de470c9c07bfc12b36dcf40?narHash=sha256-WrDV0FPMVd2Sq9hkR5LNHudS3OSMmUrs90JUTN%2BMXpA%3D' (2024-07-06)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=49ee0e94463abada1de470c9c07bfc12b36dcf40&shallow=1' (2024-07-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-on-droid/nmd/scss-reset':
+    'github:andreymatin/scss-reset/0cf50e27a4e95e9bb5b1715eedf9c54dee1a5a91?narHash=sha256-muDlZJPtXDIGevSEWkicPP0HQ6VtucbkMNygpGlBEUM%3D' (2021-09-12)
+  → 'git+https://github.com/andreymatin/scss-reset?ref=refs/heads/master&rev=0cf50e27a4e95e9bb5b1715eedf9c54dee1a5a91&shallow=1' (2021-09-12)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix-topology':
+    'github:oddlama/nix-topology/28e9dc901ff38a8fa2d24bccd5f89511d6d8324e?narHash=sha256-hh9XBz0K1ypZ%2BneezgIPCSsnWFKEq8VfV/1aUSPu3OA%3D' (2026-05-03)
+  → 'git+https://github.com/oddlama/nix-topology?ref=refs/heads/main&rev=28e9dc901ff38a8fa2d24bccd5f89511d6d8324e&shallow=1' (2026-05-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nix2container':
+    'github:nlewo/nix2container/76be9608a7f4d6c985d28b0e7be903ae2547df3e?narHash=sha256-2lguQpLPQaxpQCJjXhmEEAfabwsAhkP29Z7fgLzHARA%3D' (2026-04-06)
+  → 'git+https://github.com/nlewo/nix2container?ref=refs/heads/master&rev=76be9608a7f4d6c985d28b0e7be903ae2547df3e&shallow=1' (2026-04-06)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixd':
+    'github:nix-community/nixd/d37a39b1a53a5aa0e5e76cbe753b4228a0852a68?narHash=sha256-b199ksmO8NK68CIha/ZTGTy2oM%2BkZXaWS%2BQ4q54sEv8%3D' (2026-05-04)
+  → 'git+https://github.com/nix-community/nixd?ref=refs/heads/main&rev=d37a39b1a53a5aa0e5e76cbe753b4228a0852a68&shallow=1' (2026-05-04)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixos-2505':
+    'github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d?narHash=sha256-16KkgfdYqjaeRGBaYsNrhPRRENs0qzkQVUooNHtoy2w%3D' (2026-01-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=ac62194c3917d5f474c1a844b6fd6da2db95077d&shallow=1' (2026-01-02)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixos-2605':
+    'github:NixOS/nixpkgs/26f4107e47e3ad0ffd0db220469ba83b6f6d96e8?narHash=sha256-OaQwAtPMTjQiY2sT/2/62UbSPhzP/0aDnWzMm/NCiUw%3D' (2026-10-15)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=26f4107e47e3ad0ffd0db220469ba83b6f6d96e8&shallow=1' (2026-10-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixos-anywhere':
+    'github:numtide/nixos-anywhere/92f82c5196a5f8588be4967e535c4cfd35e85902?narHash=sha256-D%2BRQ%2BDaIC/GVwv5lUs7e8jSmh8aPc77Kg/gRjaS25Zk%3D' (2026-02-01)
+  → 'git+https://github.com/numtide/nixos-anywhere?ref=refs/heads/main&rev=92f82c5196a5f8588be4967e535c4cfd35e85902&shallow=1' (2026-02-01)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixos-anywhere/nix-vm-test':
+    'github:Enzime/nix-vm-test/58c15f78947b431d6c206e0966500c7e9139bd2f?narHash=sha256-R6qzhu%2BYJolxE2vUsPQWWwUKMbAG5nXX3pBtg8BNX38%3D' (2026-01-22)
+  → 'git+https://github.com/Enzime/nix-vm-test?ref=refs/heads/main&rev=58c15f78947b431d6c206e0966500c7e9139bd2f&shallow=1' (2026-01-22)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixos-images':
+    'github:nix-community/nixos-images/10f08bc246d2be8fb588b6f1d30fcb073814432a?narHash=sha256-Y1R0dyeXjWROODY78DCRmOpieb00xdCpM3tTg3WlADI%3D' (2026-05-07)
+  → 'git+https://github.com/nix-community/nixos-images?ref=refs/heads/main&rev=10f08bc246d2be8fb588b6f1d30fcb073814432a&shallow=1' (2026-05-07)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/nixpkgs-unstable':
+    'github:NixOS/nixpkgs/549bd84d6279f9852cae6225e372cc67fb91a4c1?narHash=sha256-hGdgeU2Nk87RAuZyYjyDjFL6LK7dAZN5RE9%2BhrDTkDU%3D' (2026-05-05)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=549bd84d6279f9852cae6225e372cc67fb91a4c1&shallow=1' (2026-05-05)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/terranix':
+    'github:terranix/terranix/306ce146bf0324dc3b3c45c095036b6f0e26bf35?narHash=sha256-6KFxpxyXjcqhOexc7ZeaXVWdDtGb6zO8HtjBEci9DfU%3D' (2026-03-16)
+  → 'git+https://github.com/terranix/terranix?ref=refs/heads/main&rev=306ce146bf0324dc3b3c45c095036b6f0e26bf35&shallow=1' (2026-03-16)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/treefmt-nix':
+    'github:numtide/treefmt-nix/790751ff7fd3801feeaf96d7dc416a8d581265ba?narHash=sha256-pc20NRoMdiar8oPQceQT47UUZMBTiMdUuWrYu2obUP0%3D' (2026-04-08)
+  → 'git+https://github.com/numtide/treefmt-nix?ref=refs/heads/main&rev=790751ff7fd3801feeaf96d7dc416a8d581265ba&shallow=1' (2026-04-08)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/nixos-modules/vscode-server':
+    'github:nix-community/nixos-vscode-server/92ce71c3ba5a94f854e02d57b14af4997ab54ef0?narHash=sha256-yHmd2B13EtBUPLJ%2Bx0EaBwNkQr9LTne1arLVxT6hSnY%3D' (2026-02-03)
+  → 'git+https://github.com/nix-community/nixos-vscode-server?ref=refs/heads/master&rev=92ce71c3ba5a94f854e02d57b14af4997ab54ef0&shallow=1' (2026-02-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/reprobuild-brew-packages-src':
+    'github:metacraft-labs/reprobuild-brew-packages/49f4057f05b2ebd69d764208279ad5c8b1379fab?narHash=sha256-xPElj3SBoCxg%2BpXSrEhpL2AZqrlV2Qqp69ZeqH9Sv%2BA%3D' (2026-10-15)
+  → 'git+https://github.com/metacraft-labs/reprobuild-brew-packages?ref=refs/heads/stable&rev=49f4057f05b2ebd69d764208279ad5c8b1379fab&shallow=1' (2026-10-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/reprobuild-ct-test-runner-src':
+    'github:metacraft-labs/reprobuild-ct-test-runner/69167f4226e0faca4fb64cb0e913c7b49eddf853'
+  → 'git+https://github.com/metacraft-labs/reprobuild-ct-test-runner?ref=refs/heads/dev&rev=69167f4226e0faca4fb64cb0e913c7b49eddf853&shallow=1' (2026-10-07)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/reprobuild-nix-packages-src':
+    'github:metacraft-labs/reprobuild-nix-packages/bb14c2e1b25e50be320261bea93400263f2deeb5?narHash=sha256-XQmgI0sb8lYC3a4cJ7Pt5bxm9HFDz6XTRjJqSEeypbI%3D' (2026-10-23)
+  → 'git+https://github.com/metacraft-labs/reprobuild-nix-packages?ref=refs/heads/stable&rev=bb14c2e1b25e50be320261bea93400263f2deeb5&shallow=1' (2026-10-23)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/reprobuild-test-adapters-src':
+    'github:metacraft-labs/reprobuild-test-adapters/b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24'
+  → 'git+https://github.com/metacraft-labs/reprobuild-test-adapters?ref=refs/heads/dev&rev=b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24&shallow=1' (2026-10-12)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/runquota-src':
+    'github:metacraft-labs/runquota/9818dc0c90be8ba7993424a7bbfbb6e009ffa965?narHash=sha256-A9b%2BrJTlp/pz6MgmZot/WDfvozmOYzBpPFOhRbxUUAM%3D' (2026-10-29)
+  → 'git+https://github.com/metacraft-labs/runquota?ref=refs/heads/stable&rev=9818dc0c90be8ba7993424a7bbfbb6e009ffa965&shallow=1' (2026-10-29)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/runquota-src/nim-shm-lease':
+    'github:metacraft-labs/nim-shm-lease/22e3100cdb4fbc374689ddac55b4b32c90654140?narHash=sha256-hjlaK5aECxEbCGhG9CSPVOhTQoyFdF64m9nieVapDD8%3D' (2026-09-28)
+  → 'git+https://github.com/metacraft-labs/nim-shm-lease?ref=refs/heads/dev&rev=22e3100cdb4fbc374689ddac55b4b32c90654140&shallow=1' (2026-09-28)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/runquota-src/release-nimcrypto-src':
+    'github:cheatfate/nimcrypto/69eec0375dd146aede41f920c702c531bfe89c6b?narHash=sha256-Z6oaGzRiai/hLdudDb/VP6euoiEKG6T4sivucfmdFyM%3D' (2025-02-15)
+  → 'git+https://github.com/cheatfate/nimcrypto?ref=refs/heads/master&rev=69eec0375dd146aede41f920c702c531bfe89c6b&shallow=1' (2025-02-15)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/runquota-src/runquota-package-catalog':
+    'github:metacraft-labs/reprobuild-packages/4e2fd1dcabf8ae8eac28a2d27c3160233589c1e6?narHash=sha256-U6iZFGwIW9UKtLoBTiA53J2uIEsIP/k9PxZl65/9n5k%3D' (2026-10-03)
+  → 'git+https://github.com/metacraft-labs/reprobuild-packages?ref=refs/heads/stable&rev=4e2fd1dcabf8ae8eac28a2d27c3160233589c1e6&shallow=1' (2026-10-03)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/stackable-hooks-macos-tools':
+    'github:metacraft-labs/stackable-hooks-macos-tools/1ad378d58776ec9b6cc73e1c27b8e53c15676f03?narHash=sha256-l4rPNg0DzGmaNpBpCFGTM6qFAg2Og0HCA5X/yny0/R0%3D' (2026-10-14)
+  → 'git+https://github.com/metacraft-labs/stackable-hooks-macos-tools?ref=refs/heads/dev&rev=1ad378d58776ec9b6cc73e1c27b8e53c15676f03&shallow=1' (2026-10-14)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/stackable-hooks-macos-tools/flake-utils':
+    'github:numtide/flake-utils/11707dc2f618dd54ca8739b309ec4fc024de578b?narHash=sha256-l0KFg5HjrsfsO/JpG%2Br7fRrqm12kzFHyUHqHCVpMMbI%3D' (2024-11-13)
+  → 'git+https://github.com/numtide/flake-utils?ref=refs/heads/main&rev=11707dc2f618dd54ca8739b309ec4fc024de578b&shallow=1' (2024-11-13)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/stackable-hooks-macos-tools/flake-utils/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/stackable-hooks-macos-tools/nixpkgs':
+    'github:NixOS/nixpkgs/8ce4ef6cb6f871616146b9fe26d2a5ae594e94fe?narHash=sha256-xB8mKMOx1IA9vTDNLmJZ6n4wCMq/cuWBBOzGCRnqxrU%3D' (2026-09-10)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=8ce4ef6cb6f871616146b9fe26d2a5ae594e94fe&shallow=1' (2026-09-10)
+• Updated input 'mcl-blockchain/nixos-modules/reprobuild/test-certificates-tools-src':
+    'github:metacraft-labs/test-certificates-tools/4b395de551d86c745d6eb8ebf7c7228df25298f5?narHash=sha256-kj7SWWfs675mrVpN5iiaBenh/hiKAP68aPNTADmSwP8%3D' (2026-11-01)
+  → 'git+https://github.com/metacraft-labs/test-certificates-tools?ref=refs/heads/stable&rev=4b395de551d86c745d6eb8ebf7c7228df25298f5&shallow=1' (2026-11-01)
+• Updated input 'mcl-blockchain/nixos-modules/systems':
+    'github:nix-systems/default/da67096a3b9bf56a91d16901293e51ba5b49a27e?narHash=sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768%3D' (2023-04-09)
+  → 'git+https://github.com/nix-systems/default?ref=refs/heads/main&rev=da67096a3b9bf56a91d16901293e51ba5b49a27e&shallow=1' (2023-04-09)
+• Updated input 'mcl-blockchain/nixos-modules/terranix':
+    'github:terranix/terranix/306ce146bf0324dc3b3c45c095036b6f0e26bf35?narHash=sha256-6KFxpxyXjcqhOexc7ZeaXVWdDtGb6zO8HtjBEci9DfU%3D' (2026-03-16)
+  → 'git+https://github.com/terranix/terranix?ref=refs/heads/main&rev=306ce146bf0324dc3b3c45c095036b6f0e26bf35&shallow=1' (2026-03-16)
+• Updated input 'mcl-blockchain/nixos-modules/treefmt-nix':
+    'github:numtide/treefmt-nix/790751ff7fd3801feeaf96d7dc416a8d581265ba?narHash=sha256-pc20NRoMdiar8oPQceQT47UUZMBTiMdUuWrYu2obUP0%3D' (2026-04-08)
+  → 'git+https://github.com/numtide/treefmt-nix?ref=refs/heads/main&rev=790751ff7fd3801feeaf96d7dc416a8d581265ba&shallow=1' (2026-04-08)
+• Updated input 'mcl-blockchain/nixos-modules/vscode-server':
+    'github:nix-community/nixos-vscode-server/92ce71c3ba5a94f854e02d57b14af4997ab54ef0?narHash=sha256-yHmd2B13EtBUPLJ%2Bx0EaBwNkQr9LTne1arLVxT6hSnY%3D' (2026-02-03)
+  → 'git+https://github.com/nix-community/nixos-vscode-server?ref=refs/heads/master&rev=92ce71c3ba5a94f854e02d57b14af4997ab54ef0&shallow=1' (2026-02-03)
+CodeTracer TON/Tolk Recorder dev shell
+dev env: /nix/store/wps93w1c5cljwfnrz1dvd8pbw7g8f8xy-nix-shell-env
+/nix/store/6gk1dh97m5n50scj3yh0ckn62x605pr9-cargo-1.95.0/bin/cargo
+/nix/store/gwm6hsfi1iqxr6glckmrycpwm3sfcbs4-rustc-wrapper-1.95.0/bin/rustc
+/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/bin/nim
+/nix/store/gxzngx6wdp98a6ndzncfsip5ql94vb4k-nimble-0.20.1/bin/nimble
+/nix/store/lccvn99vpz9xz6c9faamsqas3kb2r78h-just-1.51.0/bin/just
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+rustc 1.95.0 (59807616e 2026-04-14) (built from a source tarball)
+clippy 0.1.95
+rustfmt 1.9.0
+Nim Compiler Version 2.2.4 [Linux: amd64]
+nimble v0.20.1 compiled at 1980-01-01 00:00:00
+just 1.51.0
+ruby 3.4.9 (2026-03-11 revision 76cca827ab) +PRISM [x86_64-linux]
+Python 3.13.15
+nix-instantiate (Nix) 2.34.6
+CARGO_HOME=/home/gate/.cache/codetracer-ton-recorder/cargo-home
+--- end output ---
+end     : 2026-12-12T08:51:48Z
+exit    : 0
+duration: 307.1s
+tracked-files modified after step: none
+
+=== STEP S1-prepare-ci
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec just prepare-ci'   (as user gate, uid 30033)
+extra env: GITHUB_WORKSPACE=/home/gate/merged/codetracer-ton-recorder
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:51:57Z
+--- output ---
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+CodeTracer TON/Tolk Recorder dev shell
+    Prompt: No local packages.json found, download it from internet? -> [forced yes]
+Downloading Official package list
+    Success Package list downloaded.
+Downloading https://github.com/status-im/nim-stew using git
+    Warning Error getting official releases from github
+Downloading https://github.com/arnetheduck/nim-results using git
+     Info:  Ignoring results:0.4.0 because out of range >= 0.5.0
+Downloading https://github.com/status-im/nim-unittest2 using git
+     Info:  Ignoring unittest2:0.2.6 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.5 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.4 because out of range >= 0.3.0
+Downloading https://github.com/arnetheduck/nim-results using git
+Downloading https://github.com/arnetheduck/nim-results using git
+--- end output ---
+end     : 2026-12-12T08:52:46Z
+exit    : 0
+duration: 48.2s
+tracked-files modified after step: none
+
+=== STEP S2-lint
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec just lint'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:52:49Z
+--- output ---
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+CodeTracer TON/Tolk Recorder dev shell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.4
+  Downloaded clap_lex v1.1.0
+  Downloaded colorchoice v1.0.5
+  Downloaded itoa v1.0.18
+  Downloaded anstyle-query v1.1.5
+  Downloaded darling_macro v0.23.0
+  Downloaded crc32c v0.6.8
+  Downloaded clap_derive v4.6.0
+  Downloaded indenter v0.3.4
+  Downloaded fastrand v2.3.0
+  Downloaded ciborium-io v0.2.2
+  Downloaded equivalent v1.0.2
+  Downloaded dyn-clone v1.0.20
+  Downloaded rustc_version v0.4.1
+  Downloaded generic-array v0.14.7
+  Downloaded ref-cast-impl v1.0.25
+  Downloaded subtle v2.6.1
+  Downloaded utf8parse v0.2.2
+  Downloaded schemars_derive v0.8.22
+  Downloaded zmij v1.0.21
+  Downloaded zeroize v1.8.2
+  Downloaded tempfile v3.27.0
+  Downloaded zerocopy-derive v0.8.48
+  Downloaded time-core v0.1.8
+  Downloaded unicode-ident v1.0.24
+  Downloaded ucd-trie v0.1.7
+  Downloaded typenum v1.19.0
+  Downloaded chrono v0.4.44
+  Downloaded tycho-vm v0.3.4
+  Downloaded serde_with v3.18.0
+  Downloaded tycho-types v0.3.3
+  Downloaded time v0.3.47
+  Downloaded rustix v1.1.4
+  Downloaded curve25519-dalek v4.1.3
+  Downloaded syn v2.0.117
+  Downloaded thiserror v2.0.18
+  Downloaded serde_json v1.0.149
+  Downloaded clap_builder v4.6.0
+  Downloaded uuid v1.23.1
+  Downloaded version_check v0.9.5
+  Downloaded pest v2.8.6
+  Downloaded num-bigint v0.4.6
+  Downloaded indexmap v2.13.0
+  Downloaded libc v0.2.183
+  Downloaded hashbrown v0.16.1
+  Downloaded time-macros v0.2.27
+  Downloaded serde v1.0.228
+  Downloaded schemars v1.2.1
+  Downloaded hashbrown v0.12.3
+  Downloaded cc v1.2.58
+  Downloaded serde_derive v1.0.228
+  Downloaded zerocopy v0.8.48
+  Downloaded strsim v0.11.1
+  Downloaded serde_core v1.0.228
+  Downloaded schemars v0.9.0
+  Downloaded pest_meta v2.8.6
+  Downloaded memchr v2.8.0
+  Downloaded darling_core v0.23.0
+  Downloaded darling_core v0.21.3
+  Downloaded clap v4.6.0
+  Downloaded bytes v1.11.1
+  Downloaded typeid v1.0.3
+  Downloaded tycho-vm-proc v0.3.3
+  Downloaded tycho-crypto v0.4.0
+  Downloaded tl-scheme v0.3.0
+  Downloaded tl-proto-proc v0.5.4
+  Downloaded smallvec v1.15.1
+  Downloaded serde_with_macros v3.18.0
+  Downloaded schemars v0.8.22
+  Downloaded proc-macro2 v1.0.106
+  Downloaded pest_generator v2.8.6
+  Downloaded pest_derive v2.8.6
+  Downloaded once_cell v1.21.4
+  Downloaded num-traits v0.2.19
+  Downloaded jobserver v0.1.34
+  Downloaded indexmap v1.9.3
+  Downloaded half v2.7.1
+  Downloaded getrandom v0.4.2
+  Downloaded getrandom v0.3.4
+  Downloaded eyre v0.6.12
+  Downloaded digest v0.10.7
+  Downloaded darling v0.23.0
+  Downloaded darling v0.21.3
+  Downloaded ciborium v0.2.2
+  Downloaded cbor4ii v1.2.3
+  Downloaded blake2 v0.10.6
+  Downloaded bitflags v2.11.0
+  Downloaded autocfg v1.5.0
+  Downloaded anyhow v1.0.102
+  Downloaded anstyle v1.0.14
+  Downloaded anstream v1.0.0
+  Downloaded ahash v0.8.12
+  Downloaded thiserror-impl v2.0.18
+  Downloaded shlex v1.3.0
+  Downloaded serde_derive_internals v0.29.1
+  Downloaded zstd-sys v2.0.16+zstd.1.5.7
+  Downloaded semver v1.0.27
+  Downloaded quote v1.0.45
+  Downloaded iana-time-zone v0.1.65
+  Downloaded deranged v0.5.8
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded find-msvc-tools v0.1.9
+  Downloaded anstyle-parse v1.0.0
+  Downloaded tycho-types-proc v0.3.0
+  Downloaded tl-proto v0.5.4
+  Downloaded sha2 v0.10.9
+  Downloaded pkg-config v0.3.33
+  Downloaded num-integer v0.1.46
+  Downloaded serde_repr v0.1.20
+  Downloaded rustc-hash v2.1.2
+  Downloaded num-derive v0.4.2
+  Downloaded num-conv v0.2.1
+  Downloaded ident_case v1.0.1
+  Downloaded hex v0.4.3
+  Downloaded crc-catalog v2.4.0
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded crypto-common v0.1.7
+  Downloaded crc v3.4.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded ref-cast v1.0.25
+  Downloaded powerfmt v0.2.0
+  Downloaded heck v0.5.0
+  Downloaded fnv v1.0.7
+  Downloaded errno v0.3.14
+  Downloaded block-buffer v0.10.4
+  Downloaded darling_macro v0.21.3
+  Downloaded ciborium-ll v0.2.2
+  Downloaded base64 v0.22.1
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+    Checking cfg-if v1.0.4
+   Compiling version_check v0.9.5
+   Compiling typenum v1.19.0
+   Compiling strsim v0.11.1
+   Compiling ident_case v1.0.1
+   Compiling generic-array v0.14.7
+   Compiling libc v0.2.183
+   Compiling serde_core v1.0.228
+   Compiling ucd-trie v0.1.7
+   Compiling semver v1.0.27
+   Compiling syn v2.0.117
+   Compiling memchr v2.8.0
+   Compiling rustc_version v0.4.1
+   Compiling pest v2.8.6
+   Compiling thiserror v2.0.18
+   Compiling autocfg v1.5.0
+   Compiling zerocopy v0.8.48
+   Compiling pest_meta v2.8.6
+   Compiling num-traits v0.2.19
+    Checking subtle v2.6.1
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+   Compiling serde v1.0.228
+   Compiling crc-catalog v2.4.0
+   Compiling crc v3.4.0
+   Compiling pest_generator v2.8.6
+   Compiling jobserver v0.1.34
+   Compiling darling_core v0.23.0
+    Checking digest v0.10.7
+    Checking cpufeatures v0.2.17
+   Compiling find-msvc-tools v0.1.9
+   Compiling rustc-hash v2.1.2
+   Compiling getrandom v0.4.2
+   Compiling shlex v1.3.0
+   Compiling zmij v1.0.21
+   Compiling cc v1.2.58
+   Compiling curve25519-dalek v4.1.3
+   Compiling zerocopy-derive v0.8.48
+   Compiling thiserror-impl v2.0.18
+   Compiling serde_derive v1.0.228
+   Compiling pest_derive v2.8.6
+   Compiling darling_macro v0.23.0
+   Compiling tl-scheme v0.3.0
+   Compiling serde_json v1.0.149
+   Compiling getrandom v0.3.4
+    Checking once_cell v1.21.4
+   Compiling pkg-config v0.3.33
+   Compiling fnv v1.0.7
+   Compiling darling_core v0.21.3
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling tl-proto-proc v0.5.4
+   Compiling darling v0.23.0
+   Compiling curve25519-dalek-derive v0.1.1
+    Checking sha2 v0.10.9
+   Compiling serde_derive_internals v0.29.1
+   Compiling crc32c v0.6.8
+   Compiling ahash v0.8.12
+    Checking dyn-clone v1.0.20
+    Checking zeroize v1.8.2
+    Checking smallvec v1.15.1
+   Compiling typeid v1.0.3
+    Checking utf8parse v0.2.2
+    Checking itoa v1.0.18
+    Checking bitflags v2.11.0
+    Checking bytes v1.11.1
+   Compiling schemars v0.8.22
+   Compiling schemars_derive v0.8.22
+    Checking anstyle-parse v1.0.0
+    Checking tl-proto v0.5.4
+   Compiling darling_macro v0.21.3
+    Checking half v2.7.1
+   Compiling serde_with_macros v3.18.0
+    Checking num-integer v0.1.46
+    Checking ciborium-io v0.2.2
+    Checking anstyle v1.0.14
+    Checking hex v0.4.3
+    Checking colorchoice v1.0.5
+    Checking anstyle-query v1.1.5
+   Compiling anyhow v1.0.102
+    Checking is_terminal_polyfill v1.70.2
+    Checking anstream v1.0.0
+    Checking tycho-crypto v0.4.0
+    Checking ciborium-ll v0.2.2
+    Checking num-bigint v0.4.6
+    Checking serde_with v3.18.0
+   Compiling darling v0.21.3
+    Checking uuid v1.23.1
+   Compiling serde_repr v0.1.20
+   Compiling tycho-types-proc v0.3.0
+   Compiling num-derive v0.4.2
+   Compiling eyre v0.6.12
+   Compiling heck v0.5.0
+    Checking base64 v0.22.1
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/gate/merged/codetracer-trace-format/codetracer_trace_writer_nim)
+    Checking clap_lex v1.1.0
+    Checking codetracer_trace_types v0.19.0 (/home/gate/merged/codetracer-trace-format/codetracer_trace_types)
+    Checking clap_builder v4.6.0
+   Compiling clap_derive v4.6.0
+    Checking tycho-types v0.3.3
+   Compiling tycho-vm-proc v0.3.3
+    Checking ciborium v0.2.2
+    Checking cbor4ii v1.2.3
+    Checking blake2 v0.10.6
+    Checking indenter v0.3.4
+   Compiling rustix v1.1.4
+    Checking clap v4.6.0
+    Checking linux-raw-sys v0.12.1
+    Checking fastrand v2.3.0
+    Checking tycho-vm v0.3.4
+    Checking tempfile v3.27.0
+    Checking codetracer-ton-recorder v0.1.0 (/home/gate/merged/codetracer-ton-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 54.44s
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from trace-sandbox --help
+ok: 'CODETRACER_FORMAT' absent from trace-sandbox --help
+ok: '--out-dir' present in trace-sandbox --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: 'codetracer-ton-recorder' present in --version output
+ok: CODETRACER_TON_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_TON_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+bash tests/verify-rust-floor-matches-dependencies.sh
+ Downloading crates ...
+  Downloaded android_system_properties v0.1.5
+  Downloaded futures-task v0.3.32
+  Downloaded anstyle-wincon v3.0.11
+  Downloaded rustversion v1.0.22
+  Downloaded crunchy v0.2.4
+  Downloaded once_cell_polyfill v1.70.2
+  Downloaded unicode-xid v0.2.6
+  Downloaded id-arena v2.3.0
+  Downloaded leb128fmt v0.1.0
+  Downloaded windows-interface v0.59.3
+  Downloaded wit-bindgen-rust-macro v0.51.0
+  Downloaded windows-result v0.4.1
+  Downloaded windows-strings v0.5.1
+  Downloaded windows-link v0.2.1
+  Downloaded windows-implement v0.60.2
+  Downloaded wasm-bindgen-shared v0.2.123
+  Downloaded iana-time-zone-haiku v0.1.2
+  Downloaded futures-core v0.3.32
+  Downloaded wasm-bindgen-macro v0.2.123
+  Downloaded wasm-metadata v0.244.0
+  Downloaded wit-bindgen-core v0.51.0
+  Downloaded core-foundation-sys v0.8.7
+  Downloaded foldhash v0.1.5
+  Downloaded bumpalo v3.20.2
+  Downloaded slab v0.4.12
+  Downloaded pin-project-lite v0.2.17
+  Downloaded windows-core v0.62.2
+  Downloaded wit-bindgen-rust v0.51.0
+  Downloaded wit-bindgen v0.51.0
+  Downloaded wasm-bindgen-macro-support v0.2.123
+  Downloaded wasip3 v0.4.0+wasi-0.3.0-rc-2026-01-06
+  Downloaded wit-parser v0.244.0
+  Downloaded wasip2 v1.0.2+wasi-0.2.9
+  Downloaded hashbrown v0.15.5
+  Downloaded futures-util v0.3.32
+  Downloaded js-sys v0.3.100
+  Downloaded wasm-encoder v0.244.0
+  Downloaded wit-component v0.244.0
+  Downloaded wasmparser v0.244.0
+  Downloaded wasm-bindgen v0.2.123
+  Downloaded r-efi v6.0.0
+  Downloaded prettyplease v0.2.37
+  Downloaded r-efi v5.3.0
+  Downloaded log v0.4.29
+  Downloaded fiat-crypto v0.2.9
+  Downloaded windows-sys v0.61.2
+ok: rustc >=1.88 covers the highest dependency rust-version 1.88
+ok: cargo >=1.88 covers the highest dependency rust-version 1.88
+bash tests/verify-package-no-vacuous-pass.sh
+verify-package-no-vacuous-pass: all checks passed
+--- end output ---
+end     : 2026-12-12T08:54:40Z
+exit    : 0
+duration: 110.8s
+tracked-files modified after step: none
+
+=== STEP S3-test
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec just test'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:54:47Z
+--- output ---
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+CodeTracer TON/Tolk Recorder dev shell
+cd ../codetracer-trace-format-nim && nimble buildCtPrint
+    Warning Error getting official releases from github
+  Executing task buildCtPrint in /home/gate/merged/codetracer-trace-format-nim/codetracer_trace_format.nimble
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/gate/merged/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/gate/merged/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/gate/merged/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: pebffvat_fgngr
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdragonbox.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sformatfloat.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@stypedthreads.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sos.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseopt.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstreams.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@slexbase.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparsejson.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sjson.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sbase64.nim
+CC: @m..@s..@s..@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @mcodetracer_trace_types.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@smeta_flags_json.nim
+CC: @mcodetracer_trace_writer@ssource_reload_json.nim
+CC: @m..@s..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@sunsigned_json.nim
+CC: @mcodetracer_trace_writer@sstreamed_json.nim
+CC: @mcodetracer_trace_writer@sfull_document_json.nim
+CC: @mnative_decoder.nim
+CC: @mcodetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115755 lines; 12.323s; 273.969MiB peakmem; proj: /home/gate/merged/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/gate/merged/codetracer-trace-format-nim/ct-print [SuccessX]
+CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 cargo test --locked
+   Compiling bitflags v2.11.0
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/gate/merged/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling linux-raw-sys v0.12.1
+   Compiling fastrand v2.3.0
+   Compiling tycho-types v0.3.3
+   Compiling rustix v1.1.4
+   Compiling tempfile v3.27.0
+   Compiling tycho-vm v0.3.4
+   Compiling codetracer-ton-recorder v0.1.0 (/home/gate/merged/codetracer-ton-recorder)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.53s
+     Running unittests src/lib.rs (target/debug/deps/codetracer_ton_recorder-80f07a5fb22997b4)
+
+running 68 tests
+test replay::tests::test_liteserver_client_creation ... ok
+test replay::tests::test_contract_state_empty ... ok
+test replay::tests::test_contract_state_creation ... ok
+test replay::tests::test_liteserver_fetch_returns_not_implemented ... ok
+test replay::tests::test_liteserver_fetch_transaction_returns_not_implemented ... ok
+test replay::tests::test_parse_boc_empty_payload ... ok
+test replay::tests::test_parse_boc_too_short ... ok
+test replay::tests::test_parse_boc_valid ... ok
+test replay::tests::test_parse_boc_invalid_magic ... ok
+test replay::tests::test_replay_config_construction ... ok
+test replay::tests::test_replay_config_with_source_dir ... ok
+test replay::tests::test_transaction_info_creation ... ok
+test sandbox::tests::test_convert_vm_logs_to_trace_exit_code ... ok
+test sandbox::tests::test_convert_vm_logs_to_trace_gas ... ok
+test sandbox::tests::test_convert_vm_logs_to_trace_instructions ... ok
+test sandbox::tests::test_convert_vm_logs_to_trace_stack ... ok
+test sandbox::tests::test_convert_vm_logs_to_trace_step_numbers ... ok
+test sandbox::tests::test_parse_mock_vm_log_fixture ... ok
+test sandbox::tests::test_fixture_convert_to_trace_events ... ok
+test sandbox::tests::test_parse_vm_logs_empty_input ... ok
+test sandbox::tests::test_parse_vm_logs_empty_stack ... ok
+test sandbox::tests::test_parse_vm_logs_action_trailer ... ok
+test sandbox::tests::test_parse_vm_logs_exit_code ... ok
+test sandbox::tests::test_parse_vm_logs_gas ... ok
+test sandbox::tests::test_parse_vm_logs_instruction_count ... ok
+test sandbox::tests::test_parse_vm_logs_instructions ... ok
+test replay::tests::test_replay_transaction_fails_without_liteserver ... ok
+test sandbox::tests::test_parse_vm_logs_negative_gas ... ok
+test sandbox::tests::test_parse_vm_logs_stack ... ok
+test source_map::tests::test_empty_source ... ok
+test source_map::tests::test_line_count ... ok
+test source_map::tests::test_byte_to_line_simple ... ok
+test stack_tracker::tests::test_dup ... ok
+test stack_tracker::tests::test_arithmetic_derive_name ... ok
+test stack_tracker::tests::test_lookup ... ok
+test stack_tracker::tests::test_arithmetic_with_literal ... ok
+test stack_tracker::tests::test_full_flow_test_symbolic_tracking ... ok
+test stack_tracker::tests::test_name_top ... ok
+test stack_tracker::tests::test_push_pop ... ok
+test stack_tracker::tests::test_swap ... ok
+test stack_tracker::tests::test_track_expr_binary ... ok
+test stack_tracker::tests::test_track_expr_literal ... ok
+test stack_tracker::tests::test_track_expr_mul_with_literal ... ok
+test stack_tracker::tests::test_track_expr_variable ... ok
+test stack_tracker::tests::test_variables_at_step ... ok
+test tracer::tests::test_eval_booleans ... ok
+test tracer::tests::test_eval_chain ... ok
+test tracer::tests::test_full_flow_test_evaluation ... ok
+test tracer::tests::test_parse_function_call ... ok
+test tracer::tests::test_parse_param_list ... ok
+test tracer::tests::test_eval_comparisons ... ok
+test tracer::tests::test_parse_statement_return ... ok
+test tracer::tests::test_parse_functions ... ok
+test tracer::tests::test_parse_statement_val ... ok
+test tracer::tests::test_parse_statement_var ... ok
+test tracer::tests::test_tvm_eval_simple_expr ... ok
+test tvm::tests::test_tvm_eval_booleans ... ok
+test tvm::tests::test_tvm_eval_binary_ops ... ok
+test tvm::tests::test_tvm_eval_literal ... ok
+test tvm::tests::test_tvm_eval_variable ... ok
+test tvm::tests::test_tvm_eval_comparisons ... ok
+test tvm::tests::test_tvm_multiplication ... ok
+test tvm::tests::test_tvm_full_computation ... ok
+test tvm::tests::test_tvm_push_int ... ok
+test tvm::tests::test_tvm_eval_chain ... ok
+test tvm::tests::test_tvm_push_int_medium ... ok
+test tvm::tests::test_tvm_push_int_negative ... ok
+test tvm::tests::test_tvm_stack_operations ... ok
+
+test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/codetracer_ton_recorder-de406b060c9d72eb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_cli.rs (target/debug/deps/test_cli-7195fffa4db6a17f)
+
+running 10 tests
+test test_help_flag ... ok
+test test_env_disabled_skips_recording ... ok
+test test_help_mentions_ct_print ... ok
+test test_format_flag_rejected_by_clap ... ok
+test test_record_nonexistent_file ... ok
+test test_version_flag ... ok
+test test_version_subcommand ... ok
+test test_no_format_flag_in_help ... ok
+test test_env_out_dir_used_when_flag_omitted ... ok
+test test_recorded_trace_via_ct_print_json ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/test_ctfs_audit.rs (target/debug/deps/test_ctfs_audit-2124b9e4e5672873)
+
+running 3 tests
+test ctfs_reader_sees_sandbox_out_message_event ... ok
+test ctfs_writer_produces_ct_container ... ok
+test call_arg_staging_does_not_empty_trace ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
+     Running tests/test_sandbox.rs (target/debug/deps/test_sandbox-e1751950ae0ab177)
+
+running 18 tests
+test conversion_carries_each_entrys_actions ... ok
+test action_before_any_instruction_is_rejected ... ok
+test every_action_prefix_is_accepted ... ok
+test action_with_an_empty_payload_is_ignored ... ok
+test every_out_message_action_name_is_routed_as_out_message ... ok
+test log_truncated_after_an_instruction_is_rejected ... ok
+test instruction_text_is_trimmed ... ok
+test malformed_exit_code_is_rejected ... ok
+test malformed_gas_lines_are_rejected ... ok
+test malformed_stack_lines_are_rejected ... ok
+test non_zero_exit_code_is_attached_to_the_last_entry ... ok
+test stack_with_only_whitespace_inside_brackets_is_empty ... ok
+test out_message_action_name_ignores_case_and_punctuation ... ok
+test unrecognised_lines_are_skipped ... ok
+test actions_are_recorded_with_their_metadata ... ok
+test trace_has_one_step_per_instruction_with_the_top_of_stack ... ok
+test non_zero_exit_code_is_recorded_as_a_tvm_exception ... ok
+test zero_exit_code_records_no_exception ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+
+     Running tests/test_source_map.rs (target/debug/deps/test_source_map-934b5f26f3cf053f)
+
+running 4 tests
+test source_code_returns_the_text_verbatim ... ok
+test offsets_inside_a_line_map_to_that_line ... ok
+test offsets_are_utf8_byte_offsets ... ok
+test the_newline_byte_belongs_to_the_line_it_ends ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_stack_tracker.rs (target/debug/deps/test_stack_tracker-d8c2edc8bbbdd81e)
+
+running 17 tests
+test arithmetic_derives_name_with_each_operator_symbol ... ok
+test arithmetic_spells_an_anonymous_left_operand_by_its_value ... ok
+test dup_with_a_position_past_the_bottom_is_a_no_op ... ok
+test dup_positions_count_from_the_top ... ok
+test arithmetic_with_a_single_operand_pushes_an_anonymous_result ... ok
+test lookup_returns_the_most_recently_pushed_entry_of_a_name ... ok
+test name_top_names_only_the_top_entry ... ok
+test name_top_on_an_empty_stack_does_nothing ... ok
+test swap_positions_count_from_the_top ... ok
+test swap_with_a_position_past_the_bottom_is_a_no_op ... ok
+test track_expr_does_not_split_inside_parentheses ... ok
+test track_expr_does_not_split_around_an_operator_missing_an_operand ... ok
+test track_expr_ignores_surrounding_whitespace ... ok
+test track_expr_left_associates_mixed_plus_and_minus ... ok
+test track_expr_names_each_binary_operator ... ok
+test track_expr_splits_a_chain_at_its_last_operator ... ok
+test track_expr_reads_a_sign_after_an_operator_as_part_of_the_operand ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_tracer.rs (target/debug/deps/test_tracer-cc20c47adcaa214d)
+
+running 35 tests
+test test_address_coins_test_via_ct_print_full ... ok
+test test_bitwise_ops_test_via_ct_print_full ... ok
+test test_arg_passing_test_via_ct_print_full ... ok
+test test_builder_refs_test_via_ct_print_full ... ok
+test test_contract_entrypoints_test_via_ct_print_full ... ok
+test test_cell_ops_test_via_ct_print_full ... ok
+test test_cell_ops_test_storage_io_events ... ok
+test test_error_paths_test_emits_throw_event ... ok
+test test_error_paths_test_via_ct_print_full ... ok
+test test_control_flow_test_loops_and_branches_executed ... ok
+test test_flow_test_via_ct_print_full ... ok
+test test_control_flow_test_via_ct_print_full ... ok
+test test_function_attributes_test_via_ct_print_full ... ok
+test test_imports_test_via_ct_print_full ... ok
+test test_generics_test_via_ct_print_full ... ok
+test test_match_test_via_ct_print_full ... ok
+test test_method_receivers_test_via_ct_print_full ... ok
+test test_multiline_struct_test_via_ct_print_full ... ok
+test test_multi_message_dispatch_test_via_ct_print_full ... ok
+test test_nested_calls_test_via_ct_print_full ... ok
+test test_string_literals_test_via_ct_print_full ... ok
+test test_ton_cli_record ... ok
+test test_persistent_storage_test_via_ct_print_full ... ok
+test test_throw_unless_throw_if_test_via_ct_print_full ... ok
+test test_ton_compile_and_run ... ok
+test test_ton_compute_value ... ok
+test test_ton_function_calls ... ok
+test test_ton_step_events ... ok
+test test_ton_metadata_structure ... ok
+test test_ton_variable_values ... ok
+test test_tvm_primitives_test_via_ct_print_full ... ok
+test test_tuples_structs_test_via_ct_print_full ... ok
+test test_tuples_structs_test_value_kinds_present ... ok
+test test_type_aliases_casting_test_via_ct_print_full ... ok
+test test_variant_constructors_test_via_ct_print_full ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.43s
+
+   Doc-tests codetracer_ton_recorder
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from trace-sandbox --help
+ok: 'CODETRACER_FORMAT' absent from trace-sandbox --help
+ok: '--out-dir' present in trace-sandbox --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: 'codetracer-ton-recorder' present in --version output
+ok: CODETRACER_TON_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_TON_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+bash tests/verify-rust-floor-matches-dependencies.sh
+ok: rustc >=1.88 covers the highest dependency rust-version 1.88
+ok: cargo >=1.88 covers the highest dependency rust-version 1.88
+--- end output ---
+end     : 2026-12-12T08:56:14Z
+exit    : 0
+duration: 87.0s
+tracked-files modified after step: none
+
+=== STEP S4-build
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec just build'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:56:22Z
+--- output ---
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+CodeTracer TON/Tolk Recorder dev shell
+cargo build --locked
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/gate/merged/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling codetracer-ton-recorder v0.1.0 (/home/gate/merged/codetracer-ton-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 26.37s
+--- end output ---
+end     : 2026-12-12T08:57:19Z
+exit    : 0
+duration: 57.4s
+tracked-files modified after step: none
+
+=== STEP S5-packaging
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/dev-exec just verify-packaging-sources'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:57:23Z
+--- output ---
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+CodeTracer TON/Tolk Recorder dev shell
+just verify-package homebrew
+[verify] homebrew codetracer-ton-recorder.rb OK
+just verify-package nix
+[verify] nix default.nix OK
+just verify-package aur
+[verify] aur PKGBUILD OK
+just verify-package scoop
+[verify] scoop codetracer-ton-recorder.json OK
+just verify-package chocolatey
+[verify] chocolatey codetracer-ton-recorder.nuspec OK
+--- end output ---
+end     : 2026-12-12T08:57:55Z
+exit    : 0
+duration: 32.2s
+tracked-files modified after step: none
+
+=== STEP S6-hooks
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && bash /opt/gate/hooks-step.sh 46f4c32aa23d86500886a8bbe976b9b3f64adadc 33682e5ed7c92703a9363388a878c1d5f2c92ab3 /home/gate/hooks/codetracer-ton-recorder'   (as user gate, uid 30033)
+extra env: PIP_CERT=/etc/ssl/certs/ca-certificates.crt
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T08:58:03Z
+--- output ---
+HEAD (base)            : 46f4c32aa23d86500886a8bbe976b9b3f64adadc
+index tree (staged)    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+merge commit tree      : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+--- staged changes vs base (git diff --staged --name-status) ---
+M	src/stack_tracker.rs
+M	tests/test_stack_tracker.rs
+--- staged ADDED files (git diff --staged --diff-filter=A) ---
+<none>
+--- direct checks on every added/changed path ---
+src/stack_tracker.rs size=17KB ct-recording=no -> ok
+tests/test_stack_tracker.rs size=9KB ct-recording=no -> ok
+direct-check exit: 0
+--- pre-commit pre-commit 4.7.0 : run on the staged files (default hook stage) ---
+[INFO] Initializing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Initializing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Installing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+[INFO] Installing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+check for added large files..............................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+pre-commit (staged) exit: 0
+--- pre-commit run --all-files ---
+check for added large files..............................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+pre-commit (--all-files) exit: 0
+--- end output ---
+end     : 2026-12-12T08:58:14Z
+exit    : 0
+duration: 10.2s
+tracked-files modified after step: none
+
+
+=== SETUP FOR S7/S8 (ci-reprobuild.yml, linux-x64 leg) -- environment only, not counted as checks
+CI's linux leg: setup-nix; "Expose owning non-SIP Bash"; setup-dev-env with env-flavor reprobuild (installs the pinned
+repro, then a `repro exec` witness); then `dev-exec repro build|test --tool-provisioning=nix`, where the reprobuild
+dev-exec is `repro exec <root> -- bash -c 'cd -- "$1" && shift && exec "$@"' dev-exec "$PWD" <abs repro> <verb> ...
+--daemon=off`. Reproduced here as user gate:
+- engine: metacraft-github-actions pins/reprobuild.json (read at dev dd1cfa7fe0168334c2e84f5fadcf21d4298174fb) pins
+  reprobuild 7925def1228c7e617739424128fcfb6afc125a5f (0.2.38). Installed with that repo's
+  setup-reprobuild/install-pin-release.sh (route 0l, what a Linux runner takes when no cache holds the package):
+  `sha256 verified against SHA256SUMS: 62f5144a9b0c6bdb240c0ef72a52c4481abd0e1d4a5869f1faa951b9194011a3`,
+  `installed repro 0.2.38 from release pin-7925def1228c7e617739424128fcfb6afc125a5f`;
+  REPROBUILD_NIX_DAEMON_BIN=<bundle>/bin/reprobuild-nix-daemon (ran `--help`: ok).
+- "Expose owning non-SIP Bash": `dev-exec bash -c 'command -v bash'` ->
+  /nix/store/bp3vb652rrh4jnxpnzy33pgwhv6ihr7i-bash-interactive-5.3p9/bin/bash; its directory put first on PATH.
+- /opt/gate/rb-dev-exec = the reprobuild-flavor dev-exec above, verbatim in behaviour.
+- nix shim (/opt/gate/nixshim/nix, first on PATH for S7/S8 only): this session's proxy refuses github: tarball
+  downloads (HTTP 403), which the engine uses twice -- `nix print-dev-env` of the consumer flake, and its pinned
+  bootstrap toolchain selector `github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=…#gcc`.
+  The shim rewrites a `github:OWNER/REPO/<40-hex rev>[#attr]` argument to
+  `git+https://github.com/OWNER/REPO?rev=<rev>&shallow=1[#attr]` (same pinned revision, fetched over git) and gives
+  `print-dev-env`/`develop` the same --no-write-lock-file + git+https overrides as dev-exec. Nothing else changes.
+- witness `repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"'`, three attempts while
+  building that shim (environment failures, not code failures):
+    W1: no github: rewrite yet -> exit 1: "could not provision the C compiler that compiles the recipe ...
+        unable to download 'https://github.com/NixOS/nixpkgs/archive/addf7cf5….tar.gz': HTTP error 403"
+    W2: rewrite kept `narHash` as a git URL parameter -> exit 1: git "unable to access
+        'https://github.com/NixOS/nixpkgs?narHash=…/': 403" (Nix's git fetcher takes no narHash URL parameter;
+        dropped -- the 40-hex rev pins the content)
+    W3: final shim -> exit 0 in 558.9 s: "repro dev-env: ready in 558.2s (provider compiled, environment
+        re-derived)" / "setup-dev-env: repro exec witness v1"
+  Their complete output follows, then S7 and S8.
+
+=== SETUP W1: repro exec witness, attempt 1 (as gate; cwd = merged checkout) -- exit 1 (proxy 403 on github: tarball)
+--- output ---
+/opt/gate/nixshim/nix
+/home/gate/rb/tmp/reprobuild-pin-release/bin/repro
+/nix/store/bp3vb652rrh4jnxpnzy33pgwhv6ihr7i-bash-interactive-5.3p9/bin/bash
+repro 0.2.38
+usage: nix-daemon.py [-h] [--idle-exit-ms IDLE_EXIT_MS]
+                     [--socket-path SOCKET_PATH]
+
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+repro exec: error: could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /home/gate/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/gate/merged/codetracer-ton-recorder) failed (exit 1): error:
+           … while fetching the input 'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D'
+    
+           error: Failed to open archive (Source threw exception: error: unable to download 'https://github.com/NixOS/nixpkgs/archive/addf7cf5f383a3101ecfba091b98d0a1263dc9b8.tar.gz': HTTP error 403
+    
+                  response body:
+    
+                  {"message":"GitHub access to this repository is not enabled for this session. If this session has an add_repo tool (it may be a deferred tool that has to be loaded first), use it to request access to the repository you need, then retry. If add_repo answers that read access is already available and you need GitHub API or write access, call add_repo again with access:\"push\" to attach the repository with credentials. If this session has no add_repo tool, it cannot add a repository itself: use another way your instructions give to reach the repository if there is one, and otherwise say so in your answer and go on with whatever does not need it.","documentation_url":"https://docs.anthropic.com/en/docs/claude-code/github-actions"})
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+
+real	0m0.855s
+user	0m0.259s
+sys	0m0.124s
+witness rc=1
+--- end output ---
+
+=== SETUP W2: repro exec witness, attempt 2 (as gate; cwd = merged checkout) -- exit 1 (git 403: narHash passed as URL parameter)
+--- output ---
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+repro exec: error: could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /home/gate/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/gate/merged/codetracer-ton-recorder) failed (exit 1): nix-shim: fetching NixOS/nixpkgs@addf7cf5f383a3101ecfba091b98d0a1263dc9b8 over git+https
+    fatal: unable to access 'https://github.com/NixOS/nixpkgs?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D/': The requested URL returned error: 403
+    warning: could not read HEAD ref from repo at 'https://github.com/NixOS/nixpkgs?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D', using 'master'
+    fatal: unable to access 'https://github.com/NixOS/nixpkgs?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D/': The requested URL returned error: 403
+    error:
+           … while fetching the input 'git+https://github.com/NixOS/nixpkgs?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D&rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1'
+    
+           error: Failed to fetch git repository 'https://github.com/NixOS/nixpkgs?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D'
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+
+real	0m1.955s
+user	0m0.379s
+sys	0m0.195s
+witness rc=1
+--- end output ---
+
+=== SETUP W3: repro exec witness, attempt 3 (as gate; cwd = merged checkout) -- exit 0
+--- output ---
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 356 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 397 more times]
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder?submodules=1':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 26 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+repro dev-env: ready in 558.2s (provider compiled, environment re-derived)
+setup-dev-env: repro exec witness v1
+
+real	9m18.884s
+user	2m1.452s
+sys	0m28.031s
+witness rc=0
+--- end output ---
+
+=== STEP S7-repro-build
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/rb-dev-exec repro build --tool-provisioning=nix'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T09:09:12Z
+--- output ---
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+
+[########################] checked=1/1 running=0 up-to-date __repro_provider_...
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 412 more times]
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder?submodules=1':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 23 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+repro dev-env: ready in 49.0s (provider reused, environment re-derived)
+repro: preparing build
+repro: loading project interface
+repro: still loading project interface (1m00s in this step)
+repro: provisioning tools
+repro: resolving tool identities
+repro: checking provider compile
+repro: running provider compile
+repro: checking project provider graph snapshot
+repro: reading lowered graph cache
+repro: lowering project graph
+repro: checking graph actions=1
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 770 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /nix/stor...
+--- end output ---
+end     : 2026-12-12T09:14:05Z
+exit    : 0
+duration: 292.9s
+tracked-files modified after step: none
+
+=== STEP S8-repro-test
+command : bash -lc 'cd /home/gate/merged/codetracer-ton-recorder && /opt/gate/rb-dev-exec repro test --tool-provisioning=nix'   (as user gate, uid 30033)
+extra env: <none>
+HEAD    : 33682e5ed7c92703a9363388a878c1d5f2c92ab3
+tree    : a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db
+start   : 2026-12-12T09:14:08Z
+--- output ---
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 339 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 389 more times]
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder?submodules=1':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 2 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+repro dev-env: ready in 81.1s (provider compiled, environment re-derived)
+repro: note: the running runquotad (pid 4568, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /home/gate/rb/tmp/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro: provisioning tools
+repro: resolving tool identities
+repro: checking provider compile
+repro: running provider compile
+repro: checking project provider graph snapshot
+repro: reading lowered graph cache
+repro: lowering project graph
+repro dev-env: preparing the environment for /home/gate/merged/codetracer-ton-recorder
+repro: note: the running runquotad (pid 4568, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /home/gate/rb/tmp/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 126 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 326 more times]
+warning: not writing modified lock file of flake 'git+file:///home/gate/merged/codetracer-ton-recorder?submodules=1':
+[gate-log: 677 override-notice lines elided; byte-identical (sha256 db28ce8c7ce12ee6) to the block printed in full in S0]
+
+[........................] checked=1/1 built=0/1 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 3 more times]
+[########################] checked=1/1 built=1/1 running=0 executed /home/gat...
+repro dev-env: ready in 48.9s (provider compiled, environment re-derived)
+repro: checking graph actions=5
+
+[####....................] checked=1/5 running=0 executed bakLockUpdate repro...
+[####+++++...............] checked=2/5 running=1 /home/gate/rb/tmp/reprobuild...
+[####++++++++++..........] checked=3/5 running=2 /home/gate/rb/tmp/reprobuild...
+[gate-log: previous line repeated 1128 more times]
+[#########+++++..........] checked=3/5 running=1 /home/gate/rb/tmp/reprobuild...
+[#########++++++++++.....] checked=4/5 running=2 /home/gate/rb/tmp/reprobuild...
+[gate-log: previous line repeated 410 more times]
+[##############+++++.....] checked=4/5 running=1 /home/gate/rb/tmp/reprobuild...
+[##############..........] checked=5/5 built=3/5 running=2 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 190 more times]
+[###################.....] checked=5/5 built=4/5 running=1 /home/gate/rb/tmp/...
+[gate-log: previous line repeated 66 more times]
+[########################] checked=5/5 built=5/5 running=0 executed /nix/stor...
+repro test: no certificate — repo not at the locked revision (.) — push from a workspace checkout of this repository: join one with `repro workspace init <org-or-url>`, run `repro ws enable <project>` for a project that includes it, and bring this commit there by fetching it from /home/gate/merged/codetracer-ton-recorder; or check out codetracer, codetracer-vscode-extension, nix-blockchain-development at the path(s) shown, beside this clone, then re-push
+TEST-COUNTS: executed=2 passed=2 failed=0 skipped=0 cached=0 total=2 unit=test-commands
+--- end output ---
+end     : 2026-12-12T09:19:24Z
+exit    : 0
+duration: 315.9s
+tracked-files modified after step: none
+
+
+=== RESULTS (merged tree a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db, HEAD 33682e5ed7c92703a9363388a878c1d5f2c92ab3, user gate)
+step                  | command (cwd = the checkout, as user gate, bash -lc)                 | exit | duration
+----------------------+----------------------------------------------------------------------+------+---------
+S0 setup (not a check)| /opt/gate/dev-exec bash -c '<toolchain report>'                      |   0  |  307.1s
+S1 prepare-ci         | GITHUB_WORKSPACE=<checkout> /opt/gate/dev-exec just prepare-ci       |   0  |   48.2s
+S2 lint               | /opt/gate/dev-exec just lint                                         |   0  |  110.8s
+S3 test               | /opt/gate/dev-exec just test                                         |   0  |   87.0s
+S4 build              | /opt/gate/dev-exec just build                                        |   0  |   57.4s
+S5 packaging          | /opt/gate/dev-exec just verify-packaging-sources                     |   0  |   32.2s
+S6 hooks              | bash /opt/gate/hooks-step.sh <base> <merge> <scratch clone>          |   0  |   10.2s
+S7 repro build        | /opt/gate/rb-dev-exec repro build --tool-provisioning=nix            |   0  |  292.9s
+S8 repro test         | /opt/gate/rb-dev-exec repro test --tool-provisioning=nix             |   0  |  315.9s
+
+What each step checked:
+  S2  cargo fmt --check: pass | cargo clippy --locked --all-targets -- -D warnings: pass (no warnings) |
+      verify-cli-convention-no-silent-skip.sh: all 17 checks ok | verify-rust-floor-matches-dependencies.sh: ok
+      (rustc/cargo >=1.88 cover the highest dependency rust-version 1.88) | verify-package-no-vacuous-pass.sh: pass
+  S3  nimble buildCtPrint: ct-print built ([SuccessX]); CODETRACER_TON_RECORDER_REQUIRE_CT_PRINT=1 cargo test --locked:
+      155 passed, 0 failed, 0 ignored, 0 filtered (lib 68, main 0, test_cli 10, test_ctfs_audit 3, test_sandbox 18,
+      test_source_map 4, test_stack_tracker 17 incl. the input's two new tests, test_tracer 35, doctests 0);
+      no `SKIP:` line anywhere; verify-cli-convention + verify-rust-floor: pass
+  S4  cargo build --locked: pass
+  S5  homebrew (ruby -c), nix (nix-instantiate --parse), aur (bash -n), scoop (manifest keys), chocolatey (nuspec): all OK
+  S6  check-added-large-files: Passed; ban-added-ct-recordings: "(no files to check) Skipped" -- pre-commit's own
+      file filter for that hook (*.ct) matched no staged path; the direct check of every changed path: ok (see F2)
+  S7  repro build: 1 graph action (codetracer-ton-recorder.cargo-build) executed, exit 0
+  S8  repro test: 5 graph actions (cargo-build, cargo-test-build, cargo-test-run, verify-cli-convention,
+      ct-print nim-c); TEST-COUNTS: executed=2 passed=2 failed=0 skipped=0 cached=0 total=2 unit=test-commands
+
+STEP COUNT: gate steps defined for this VM: 8 (S1-S8); steps that actually ran: 8; passed: 8; failed: 0.
+Root / non-root: every step ran as uid 30033 (gate). No test skipped for being or not being root; cargo test reported
+0 ignored and no `SKIP:` line; repro test reported skipped=0. No gate defect of that kind to record.
+Workspace hygiene: after every step `git status --porcelain --untracked-files=no` was empty (no tracked file changed).
+
+=== CI MATRIX (F1): every leg the repository's workflows define
+Workflows read: .github/workflows/{ci,ci-reprobuild,cross-repo-tests,publish-aur,publish-chocolatey,publish-deb,publish-homebrew,publish-rpm,publish-scoop}.yml
+and the reusable workflow ci.yml calls, metacraft-labs/devops-modules .github/workflows/reusable-recorder-ci.yml@dev
+(read at d23a2edd79e82d5812a1a161e88fa3c46dddb00b; its default `runners` input defines the three lint-and-test legs).
+
+leg                                                        | status  | reason / where
+-----------------------------------------------------------+---------+----------------------------------------------------------------
+ci.yml ci / lint-and-test [self-hosted,linux,x64]          | run     | this VM (x86_64 Linux): S1 prepare-ci, S2 lint, S3 test
+ci.yml ci / lint-and-test [self-hosted,linux,arm64]        | NOT RUN | no arm64 host in this VM (x86_64 only)
+ci.yml ci / lint-and-test [self-hosted,macos,arm64]        | NOT RUN | no macOS host in this VM
+ci.yml packaging [self-hosted,linux,x64]                   | run     | this VM: S5 verify-packaging-sources
+ci-reprobuild.yml reprobuild linux-x64                     | run     | this VM: S7 repro build + S8 repro test (repro 0.2.38 pin bundle; nix shim for github: fetches, see S7 setup)
+ci-reprobuild.yml reprobuild linux-arm64                   | NOT RUN | no arm64 host in this VM
+ci-reprobuild.yml reprobuild macos-arm64                   | NOT RUN | no macOS host in this VM
+ci-reprobuild.yml reprobuild windows-x64                   | NOT RUN | no Windows host in this VM
+ci-reprobuild.yml reprobuild windows-arm64                 | NOT RUN | no Windows host in this VM
+cross-repo-tests.yml wdio-integration [self-hosted,nixos]  | NOT RUN | needs a from-source nix build of codetracer (.#codetracer, .#db-backend) at its lock pin (the fleet Attic cache is unreachable here and cache.nixos.org does not carry them), the VS Code extension npm install, a VS Code download and an Xvfb wdio session; not attempted within this session's 3-hour budget
+publish-aur.yml push-aur [self-hosted,nixos]               | NOT RUN | release workflow: triggers only on `v*` tags / workflow_dispatch, pushes to aur.archlinux.org with org secrets; not a landing check
+publish-chocolatey.yml build-and-publish [Windows,X64]     | NOT RUN | release workflow (tags/dispatch), Windows host, needs a published GitHub release + secrets; not a landing check
+publish-deb.yml deb / amd64 [linux,x64]                    | NOT RUN | release workflow (tags/dispatch), signs and uploads to the deb bucket with secrets; not a landing check
+publish-deb.yml deb / arm64 (dispatch input) [linux,arm64] | NOT RUN | as above, and no arm64 host
+publish-homebrew.yml refresh-formula [self-hosted,nixos]   | NOT RUN | release workflow (tags/dispatch), needs a published GitHub release + tap push secrets; not a landing check
+publish-rpm.yml rpm / x86_64 [linux,x64]                   | NOT RUN | release workflow (tags/dispatch), signs and uploads with secrets; not a landing check
+publish-rpm.yml rpm / aarch64 (dispatch input) [linux,arm64] | NOT RUN | as above, and no arm64 host
+publish-scoop.yml refresh-manifest [self-hosted,nixos]     | NOT RUN | release workflow (tags/dispatch), needs a published GitHub release + bucket push secrets; not a landing check
+
+=== ADDED FILES (F2)
+Done BOTH ways (S6): (a) the merge result was STAGED -- in a scratch clone, `git checkout --detach 33682e5`, then
+`git reset --soft 46f4c32` and `git add -A`, so HEAD = base and the index = the merge tree (index tree a7b842dd…
+= merge tree a7b842dd…, checked) -- and the hooks ran on it (`pre-commit run` on the staged files, then
+`pre-commit run --all-files`); (b) each hook's check was also run directly on every added/changed path.
+  added   : none
+  changed : src/stack_tracker.rs (17 KB, not a .ct recording) -> ok
+            tests/test_stack_tracker.rs (9 KB, not a .ct recording) -> ok
+  deleted : none
+Both hooks act only on ADDED files (`git diff --staged --diff-filter=A`), so on this merge they have nothing to
+refuse; check-added-large-files reported Passed and ban-added-ct-recordings reported "(no files to check)".
+The one file the landing branch adds is this log, .land/gate-2.log, in the separate last commit: a text file
+well under the 1024 KB ceiling, not a .ct recording.
+
+=== BASE COMPARISON
+Rule: run the base tip for every step that fails on the merged tree; a red check is pre-existing only if it is
+identical at base. No step failed on the merged tree (S1-S8 all exit 0), so no step needed a base run and nothing
+is attributed to the base.
+step | merged | base | note
+(none) | -- | -- | no failing step on the merged tree; base 46f4c32 not re-run
+(A base workspace, /home/gate/base at 46f4c32 with its own sibling copies, was prepared and left unused.)
+
+=== NOTES (informational; none of these is a failure)
+- `warning: not writing modified lock file of flake ...` and the "Updated input" notices: expected with
+  --no-write-lock-file and the git+https overrides; flake.lock is unchanged (tracked files clean after every step).
+- S1: nimble printed "Warning Error getting official releases from github" and resolved stew/results/unittest2
+  from their git tags instead (results 0.5.1 was the version compiled into ct-print in S3).
+- S3: the sibling's ct-print compile printed Nim hints/warnings (XDeclaredButNotUsed, UnusedImport) in
+  codetracer-trace-format-nim; the build succeeded.
+- S8: "repro test: no certificate -- repo not at the locked revision" is the engine declining to issue a test
+  certificate for a checkout outside a repro workspace; it does not change the result (exit 0, failed=0).
+- S7/S8: "the running runquotad ... is from another build" names the engine's helper daemon left by the witness;
+  it was stopped after S8.
+- The committed log condenses the captured output without dropping distinct content: \r progress frames keep the
+  last frame, git transfer-progress lines are dropped, a run of >=3 identical lines is kept once with a
+  "[gate-log: previous line repeated N more times]" marker, and each nix override-notice block identical
+  (sha256) to the one printed in full in S0 is replaced by a marker naming its line count and hash.
+
+=== VERDICT
+TESTED TREE a7b842ddd4eedbb1d1de3cb15fd4a352d99d20db (merge 33682e5ed7c92703a9363388a878c1d5f2c92ab3; recorded before this log was added)
+gate steps defined for this VM: 8; ran: 8; passed: 8; failed: 0. Legs not run: see CI MATRIX (F1).
