@@ -1754,19 +1754,7 @@ fn test_persistent_storage_builtins_test_via_ct_print_full() {
 
     assert_metadata_program_ends_with(&doc, &source_path);
 
-    // The 1-based line of the one source line containing `needle`,
-    // read from the fixture rather than from the recording.
-    let source = std::fs::read_to_string(&source_path).expect("read the fixture");
-    let line_of = |needle: &str| -> i64 {
-        let hits: Vec<usize> = source
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.contains(needle))
-            .map(|(idx, _)| idx + 1)
-            .collect();
-        assert_eq!(hits.len(), 1, "one line contains {needle:?}: {hits:?}");
-        hits[0] as i64
-    };
+    let line = |needle: &str| line_of(&source_path, needle);
 
     // No `load_data` / `save_data` frame: the calls are primitives.
     let functions: Vec<&str> = doc["functions"]
@@ -1826,7 +1814,7 @@ fn test_persistent_storage_builtins_test_via_ct_print_full() {
 
     // Every statement of each frame steps once, at its own line.
     let lines_between =
-        |first: &str, last: &str| -> Vec<i64> { (line_of(first)..=line_of(last)).collect() };
+        |first: &str, last: &str| -> Vec<i64> { (line(first)..=line(last)).collect() };
     for (function, first, last) in [
         ("compute", "var seed_b: builder", "return bumped;"),
         (
@@ -1877,21 +1865,21 @@ fn test_persistent_storage_builtins_test_via_ct_print_full() {
                 "Write",
                 "TonSetData",
                 "save_data: Cell([7, 42])",
-                line_of("save_data(seed_c);"),
+                line("save_data(seed_c);"),
                 "compute"
             ),
             (
                 "Read",
                 "TonGetData",
                 "load_data: Cell([7, 42])",
-                line_of("var raw: cell = load_data();"),
+                line("var raw: cell = load_data();"),
                 "load_state"
             ),
             (
                 "Write",
                 "TonSetData",
                 "save_data: Cell([8, 42])",
-                line_of("save_data(c);"),
+                line("save_data(c);"),
                 "save_state"
             ),
         ],
@@ -3585,6 +3573,16 @@ fn test_imports_test_via_ct_print_full() {
         Some(0),
         "io_events; counts={counts}"
     );
+    // main's body runs in `<toplevel>` (its entry step and
+    // `return compute();`), compute steps its five statements, and
+    // double / pair_sum their two each: 2 + 5 + 2 + 2 = 11 steps.
+    assert_eq!(counts["steps"].as_u64(), Some(11), "steps; counts={counts}");
+    // 11 steps + 4 call_entry + 4 call_exit = 19 events.
+    assert_eq!(
+        doc["events"].as_array().expect("events array").len(),
+        19,
+        "events.len()"
+    );
 
     assert_step_indices_monotonic(&doc);
     assert_eq!(
@@ -3818,6 +3816,18 @@ fn test_match_test_via_ct_print_full() {
         counts["io_events"].as_u64(),
         Some(0),
         "io_events; counts={counts}"
+    );
+    // `<toplevel>` steps twice (its entry step and main's
+    // `return compute();`), compute its five statements, each
+    // dispatch_* helper its two, and each classify call four: the
+    // `result` binding, the `match`, the one arm taken and the
+    // `return`.  2 + 5 + 3 * 2 + 3 * 4 = 25 steps.
+    assert_eq!(counts["steps"].as_u64(), Some(25), "steps; counts={counts}");
+    // 25 steps + 8 call_entry + 8 call_exit = 41 events.
+    assert_eq!(
+        doc["events"].as_array().expect("events array").len(),
+        41,
+        "events.len()"
     );
 
     assert_step_indices_monotonic(&doc);
@@ -4175,8 +4185,14 @@ fn test_string_literals_test_via_ct_print_full() {
         Some(0),
         "io_events; counts={counts}"
     );
+    // `<toplevel>` steps twice (its entry step and main's
+    // `return compute();`), compute its three statements and each
+    // slice builder its two: 2 + 3 + 2 + 2 = 9 steps.
+    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
 
     let events = doc["events"].as_array().expect("events array");
+    // 9 steps + 4 call_entry + 4 call_exit = 17 events.
+    assert_eq!(events.len(), 17, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -4774,7 +4790,11 @@ fn test_tvm_primitives_test_via_ct_print_full() {
 ///
 /// The strict pin checks:
 ///   * exactly 7 calls (the `<toplevel>` root, one `onInternalMessage`
-///     frame per message, and one branch helper per message),
+///     frame per message, and one branch helper per message), 24
+///     steps and 38 events,
+///   * each message's frame steps exactly the arms its op reaches, and
+///     receives the contract context's balance and message value, the
+///     sender's address in `msgFull` and its op_code in `msgBody`,
 ///   * the per-message `op` binding cycles through `[1, 2, 3]`,
 ///   * each branch helper fires exactly once with the matching
 ///     op_code as its actual,
@@ -4822,6 +4842,19 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
         Some(0),
         "io_events; counts={counts}"
     );
+    // `<toplevel>` steps once: its entry step (there is no main).
+    // Each onInternalMessage frame steps its `op` and `processed`
+    // bindings, the `if`, the arms its op reaches and the `return`:
+    // message 1 takes the first arm (5 steps); messages 2 and 3 also
+    // step the `else if` (6 each).  Each branch helper steps twice.
+    // 1 + 5 + 6 + 6 + 3 * 2 = 24 steps.
+    assert_eq!(counts["steps"].as_u64(), Some(24), "steps; counts={counts}");
+    // 24 steps + 7 call_entry + 7 call_exit = 38 events.
+    assert_eq!(
+        doc["events"].as_array().expect("events array").len(),
+        38,
+        "events.len()"
+    );
 
     assert_step_indices_monotonic(&doc);
 
@@ -4853,6 +4886,80 @@ fn test_multi_message_dispatch_test_via_ct_print_full() {
             "<toplevel>".to_string(),
         ],
     );
+
+    // ----- per-message frame pin ----------------------------------------
+    // Each message's frame steps the arms its op reaches, and TVM hands
+    // it the same default contract context (a balance of 2 TON, a
+    // message of 1 TON from 0:0xCAFE) with a body holding its op_code.
+    let line = |needle: &str| line_of(&source_path, needle);
+    let (op, processed, branch, ret) = (
+        line("var op: int = msgBody.loadInt(32);"),
+        line("var processed: int = 0;"),
+        line("if (op == 1) {"),
+        line("return processed;"),
+    );
+    let else_if = line("} else if (op == 2) {");
+    let message_lines = [
+        vec![op, processed, branch, line("handle_deposit(op);"), ret],
+        vec![
+            op,
+            processed,
+            branch,
+            else_if,
+            line("handle_withdraw(op);"),
+            ret,
+        ],
+        vec![
+            op,
+            processed,
+            branch,
+            else_if,
+            line("handle_query(op);"),
+            ret,
+        ],
+    ];
+    let hooks = call_entries_of(&doc, "onInternalMessage");
+    assert_eq!(hooks.len(), 3, "one onInternalMessage frame per message");
+    for ((hook, op_code), lines) in hooks.iter().zip(1..=3).zip(message_lines) {
+        assert_eq!(
+            step_lines(&frame_steps(&doc, hook)),
+            lines,
+            "message {op_code}: steps"
+        );
+        let args: Vec<(&str, serde_json::Value)> = hook["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().expect("varname"),
+                    named_types(&doc, &a["value"]),
+                )
+            })
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                (
+                    "myBalance",
+                    serde_json::json!({"kind": "Int", "i": 2_000_000_000, "type": "coin"})
+                ),
+                (
+                    "msgValue",
+                    serde_json::json!({"kind": "Int", "i": 1_000_000_000, "type": "coin"})
+                ),
+                (
+                    "msgFull",
+                    serde_json::json!({"kind": "Raw", "r": "Cell([addr(0, 51966)])", "type": "TolkCell"})
+                ),
+                (
+                    "msgBody",
+                    serde_json::json!({"kind": "Raw", "r": format!("Slice([{op_code}]) @0/r0"), "type": "TolkSlice"})
+                ),
+            ],
+            "message {op_code}: arguments"
+        );
+    }
 
     // ----- per-message op binding pin -----------------------------------
     // The `op` local binds once per message; across the three
@@ -4998,6 +5105,25 @@ fn frame_steps<'a>(
             idx >= first && idx <= last && s["depth"].as_i64() == Some(depth)
         })
         .collect()
+}
+
+/// The 1-based number of the one line of `source_path` containing
+/// `needle`, read from the fixture rather than from the recording.
+fn line_of(source_path: &Path, needle: &str) -> i64 {
+    let source = std::fs::read_to_string(source_path).expect("read the fixture");
+    let hits: Vec<usize> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(needle))
+        .map(|(idx, _)| idx + 1)
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "one line of {} contains {needle:?}: {hits:?}",
+        source_path.display()
+    );
+    hits[0] as i64
 }
 
 /// The source lines of `steps`, in order.
