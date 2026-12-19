@@ -2773,7 +2773,7 @@ fn test_function_attributes_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
     // 5 program calls + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
@@ -2783,8 +2783,8 @@ fn test_function_attributes_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 13 steps + 6 call_entry + 6 call_exit = 25 events.
-    assert_eq!(events.len(), 25, "events.len()");
+    // 14 steps + 6 call_entry + 6 call_exit = 26 events.
+    assert_eq!(events.len(), 26, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2810,48 +2810,61 @@ fn test_function_attributes_test_via_ct_print_full() {
         ],
     );
 
-    // Per-step (varname, i64) trail.  `add(a, b)` and `is_positive(x)`
+    // Per-step binding trail.  `add(a, b)` and `is_positive(x)`
     // surface their formal-parameter bindings as regular Int vars
     // (alongside the locals in compute), so the trail interleaves
-    // arg-binding steps with the caller's let-binding steps.  Final
-    // grand = owner_id() + add(2,3) + store_zero() + is_positive(7)
-    //       = 42         + 5        + 0            + 1
+    // arg-binding steps with the caller's let-binding steps.
+    // `zero_cell` holds the cell the `@inline_ref` helper returns and
+    // `zero` the 32-bit int parsed back out of it.  Final
+    // grand = owner_id() + add(2,3) + zero + is_positive(7)
+    //       = 42         + 5        + 0    + 1
     //       = 48.
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
+    let zero_cell = serde_json::json!({"kind": "Raw", "r": "Cell([0])", "type": "TolkCell"});
+    let trail: Vec<(String, serde_json::Value)> = events_of_kind(&doc, "step")
+        .iter()
+        .flat_map(|s| s["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            (
+                v["varname"].as_str().expect("varname").to_string(),
+                named_types(&doc, &v["value"]),
+            )
+        })
+        .collect();
     assert_eq!(
-        observed_int_vars(&doc),
+        trail,
         vec![
-            ("oid".into(), 42),
-            ("a".into(), 2),
-            ("b".into(), 3),
-            ("sum".into(), 5),
-            ("zero".into(), 0),
-            ("x".into(), 7),
-            ("pos".into(), 1),
-            ("grand".into(), 48),
+            ("oid".to_string(), int(42)),
+            ("a".to_string(), int(2)),
+            ("b".to_string(), int(3)),
+            ("sum".to_string(), int(5)),
+            ("zero_cell".to_string(), zero_cell.clone()),
+            ("zero".to_string(), int(0)),
+            ("x".to_string(), int(7)),
+            ("pos".to_string(), int(1)),
+            ("grand".to_string(), int(48)),
         ],
     );
 
-    // Return values: owner_id->42, add->5, store_zero->0,
+    // Return values: owner_id->42, add->5, store_zero->the zero cell,
     // is_positive(7)->1, compute->48.
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
+    let returns: Vec<(String, serde_json::Value)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
             (
                 e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
+                named_types(&doc, &e["return_value"]),
             )
         })
         .collect();
     assert_eq!(
         returns,
         vec![
-            ("owner_id".into(), 42),
-            ("add".into(), 5),
-            ("store_zero".into(), 0),
-            ("is_positive".into(), 1),
-            ("compute".into(), 48),
+            ("owner_id".to_string(), int(42)),
+            ("add".to_string(), int(5)),
+            ("store_zero".to_string(), zero_cell),
+            ("is_positive".to_string(), int(1)),
+            ("compute".to_string(), int(48)),
         ],
     );
 }
@@ -6224,7 +6237,7 @@ fn test_variant_constructors_test_value_kinds_present() {
 /// field that carries a function's method ID.
 #[test]
 fn test_function_attributes_test_method_id_recorded() {
-    let Some((doc, _)) = record_and_dump_full(
+    let Some((doc, source_path)) = record_and_dump_full(
         "test_function_attributes_test_method_id_recorded",
         "function_attributes_test.tolk",
     ) else {
@@ -6240,15 +6253,34 @@ fn test_function_attributes_test_method_id_recorded() {
     let compute = call_entries_of(&doc, "compute");
     assert_eq!(compute.len(), 1, "compute calls");
 
-    // (helper, attribute line, body lines stepped, return value)
+    // (helper, body lines stepped, return value), each line read from
+    // the fixture.
+    let line = |needle: &str| line_of(&source_path, needle);
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
     let helpers = [
-        ("owner_id", 24, vec![26], 42),
-        ("add", 29, vec![31], 5),
-        ("store_zero", 34, vec![36], 0),
-        ("is_positive", 39, vec![41, 42], 1),
+        ("owner_id", vec![line("return 42;")], int(42)),
+        ("add", vec![line("return a + b;")], int(5)),
+        (
+            "store_zero",
+            vec![line("return beginCell().storeInt(0, 32).endCell();")],
+            serde_json::json!({"kind": "Raw", "r": "Cell([0])", "type": "TolkCell"}),
+        ),
+        (
+            "is_positive",
+            vec![line("if (x > 0) {"), line("return 1;")],
+            int(1),
+        ),
     ];
+    let source = std::fs::read_to_string(&source_path).expect("read the fixture");
     let stepped: Vec<i64> = step_lines(&events_of_kind(&doc, "step"));
-    for (helper, attribute_line, lines, result) in helpers {
+    for (helper, lines, result) in helpers {
+        // The attribute sits on the line above the declaration.
+        let attribute_line = line(&format!("fun {helper}(")) - 1;
+        let attribute = source.lines().nth(attribute_line as usize - 1);
+        assert!(
+            attribute.is_some_and(|a| a.starts_with('@')),
+            "{helper}: line {attribute_line} is its attribute: {attribute:?}"
+        );
         assert!(
             functions.contains(&helper),
             "{helper} is a named Function: {functions:?}"
@@ -6267,7 +6299,11 @@ fn test_function_attributes_test_method_id_recorded() {
             "{helper}: body steps"
         );
         let exit = call_exit_of(&doc, call);
-        assert_eq!(exit["return_value"]["i"], result, "{helper}: {exit}");
+        assert_eq!(
+            named_types(&doc, &exit["return_value"]),
+            result,
+            "{helper}: return"
+        );
         assert!(
             !stepped.contains(&attribute_line),
             "{helper}: its attribute line {attribute_line} is stepped"

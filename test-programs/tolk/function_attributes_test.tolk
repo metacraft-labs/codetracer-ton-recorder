@@ -20,6 +20,11 @@
 // the recorder gains a dedicated channel for it (today it is simply
 // preserved on the function struct so the test can pin function
 // presence).
+//
+// The four helpers: an `@method_id(99)` get-method, an `@inline`
+// arithmetic helper, an `@inline_ref` cell helper (`store_zero` returns
+// a cell holding a 32-bit zero, which `compute()` parses back) and an
+// `@pure` predicate.
 
 @method_id(99)
 fun owner_id(): int {
@@ -32,8 +37,8 @@ fun add(a: int, b: int): int {
 }
 
 @inline_ref
-fun store_zero(): int {
-    return 0;
+fun store_zero(): cell {
+    return beginCell().storeInt(0, 32).endCell();
 }
 
 @pure
@@ -47,7 +52,8 @@ fun is_positive(x: int): int {
 fun compute(): int {
     var oid: int = owner_id();
     var sum: int = add(2, 3);
-    var zero: int = store_zero();
+    var zero_cell: cell = store_zero();
+    var zero: int = zero_cell.beginParse().loadInt(32);
     var pos: int = is_positive(7);
     var grand: int = oid + sum + zero + pos;
     return grand;
