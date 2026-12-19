@@ -765,6 +765,26 @@ impl TolkTracer {
         Ok(())
     }
 
+    /// A type as the innermost frame sees it: its type parameters
+    /// replaced by the frame's instantiation (`T` → `coin` inside
+    /// `max_or_zero<coin>`).
+    fn resolve_type(&self, ty: &str) -> String {
+        match self.type_substs.last() {
+            Some(subst) => substitute_type(ty, subst),
+            None => ty.trim().to_string(),
+        }
+    }
+
+    /// A call's explicit type arguments, resolved in the calling frame,
+    /// so a generic function passing its own `T` on (`max<T>(a, 0)`)
+    /// instantiates the callee with the type `T` stands for.
+    fn resolved_call_type_args(&self, expr: &str) -> Vec<String> {
+        call_type_args(expr)
+            .iter()
+            .map(|t| self.resolve_type(t))
+            .collect()
+    }
+
     /// Read a context value that is a single integer (`Now`,
     /// `Balance`, `MsgValue`) from c7 on TVM.
     fn read_context_int(&self, param: ContextParam) -> Result<i64> {
@@ -840,7 +860,10 @@ impl TolkTracer {
                     field_values,
                     type_id,
                 };
-                if self.variant_constructors.contains(type_name) {
+                if self
+                    .variant_constructors
+                    .contains(strip_generic_args(type_name))
+                {
                     ValueRecord::Variant {
                         discriminator: type_name.clone(),
                         contents: Box::new(struct_record),
@@ -1077,7 +1100,9 @@ impl TolkTracer {
             .iter()
             .enumerate()
             .map(|(idx, v)| match func.params.get(idx) {
-                Some((_, ty)) => lift_to_declared_type(type_subst.get(ty).unwrap_or(ty), v.clone()),
+                Some((_, ty)) => {
+                    lift_to_declared_type(&substitute_type(ty, &type_subst), v.clone())
+                }
                 None => v.clone(),
             })
             .collect();
@@ -1133,7 +1158,7 @@ impl TolkTracer {
         let formal_types: HashMap<String, String> = func
             .params
             .iter()
-            .map(|(name, ty)| (name.clone(), type_subst.get(ty).unwrap_or(ty).clone()))
+            .map(|(name, ty)| (name.clone(), substitute_type(ty, &type_subst)))
             .collect();
         self.type_substs.push(type_subst);
         self.declared_types.push(formal_types);
@@ -1148,7 +1173,7 @@ impl TolkTracer {
         // A returned value takes the function's declared return type
         // (`fun bonus_for(...): int?` returns `30` as a non-null `int?`).
         let return_value = return_value.map(|v| match &func.return_type {
-            Some(rt) => lift_to_declared_type(type_subst.get(rt).unwrap_or(rt), v),
+            Some(rt) => lift_to_declared_type(&substitute_type(rt, &type_subst), v),
             None => v,
         });
 
@@ -1230,6 +1255,7 @@ impl TolkTracer {
                 }
                 if all_args_ok {
                     let mut dummy_env: HashMap<String, Value> = HashMap::new();
+                    let type_args = self.resolved_call_type_args(expr_str);
                     let result = self.evaluate_function(
                         source_path,
                         &callee,
@@ -1237,7 +1263,7 @@ impl TolkTracer {
                         &mut dummy_env,
                         false,
                         &arg_vals,
-                        &call_type_args(expr_str),
+                        &type_args,
                     )?;
                     // Only Int return values feed back into the TVM
                     // arithmetic pipeline; structured returns surface
@@ -1339,8 +1365,13 @@ impl TolkTracer {
             return Ok(Some(v));
         }
 
-        // 1. Struct literal: `Type { f: v, g: w }`.
+        // 1. Struct literal: `Type { f: v, g: w }`.  A generic struct's
+        // literal names its instantiation (`Box<int> { ... }`, or
+        // `Box<T> { ... }` inside a generic function, resolved through
+        // the frame's substitution): each instantiation is a type of its
+        // own.
         if let Some((type_name, fields)) = parse_struct_literal(expr) {
+            let type_name = self.resolve_type(&type_name);
             let mut out_fields = Vec::with_capacity(fields.len());
             for (fname, fexpr) in fields {
                 match self.eval_expr_to_value(&fexpr, env, source_path, func_map)? {
@@ -1427,6 +1458,7 @@ impl TolkTracer {
                 }
                 if all_args_ok {
                     let mut dummy_env: HashMap<String, Value> = HashMap::new();
+                    let type_args = self.resolved_call_type_args(expr);
                     let result = self.evaluate_function(
                         source_path,
                         &callee,
@@ -1434,7 +1466,7 @@ impl TolkTracer {
                         &mut dummy_env,
                         false,
                         &arg_vals,
-                        &call_type_args(expr),
+                        &type_args,
                     )?;
                     return Ok(result);
                 }
@@ -1506,13 +1538,8 @@ impl TolkTracer {
                     // A generic function's locals may be declared with
                     // its type parameter (`var winner: T = a;`); the
                     // frame's substitution resolves `T` first.
-                    let declared: Option<String> = type_name.as_deref().map(|t| {
-                        self.type_substs
-                            .last()
-                            .and_then(|subst| subst.get(t))
-                            .cloned()
-                            .unwrap_or_else(|| t.to_string())
-                    });
+                    let declared: Option<String> =
+                        type_name.as_deref().map(|t| self.resolve_type(t));
                     let val = match declared.as_deref() {
                         Some(t) => lift_to_declared_type(t, raw_val),
                         None => raw_val,
@@ -1729,7 +1756,7 @@ impl TolkTracer {
                 let (ctor_tag, first_field): (Option<String>, Option<Value>) = match &scrutinee_val
                 {
                     Some(Value::Struct { type_name, fields }) => (
-                        Some(type_name.clone()),
+                        Some(strip_generic_args(type_name).to_string()),
                         fields.first().map(|(_n, v)| v.clone()),
                     ),
                     _ => (None, None),
@@ -2114,7 +2141,7 @@ impl TolkTracer {
                     // this returns Ok(None) so the caller's resolver
                     // chain continues.
                     if let Value::Struct { type_name, .. } = &base {
-                        let qualified = format!("{type_name}.{method}");
+                        let qualified = format!("{}.{method}", strip_generic_args(type_name));
                         if let Some(callee) = func_map.get(qualified.as_str()) {
                             let callee = (*callee).clone();
                             // Build the actuals: receiver first, then
@@ -3089,6 +3116,16 @@ fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
         },
         ("coin", Value::Int(i)) => Value::Coin(i),
         ("int", Value::Coin(i)) => Value::Int(i),
+        // A generic struct's literal written without its type
+        // arguments takes the instantiation the binding declares.
+        (declared, Value::Struct { type_name, fields })
+            if declared != type_name && strip_generic_args(declared) == type_name =>
+        {
+            Value::Struct {
+                type_name: declared.to_string(),
+                fields,
+            }
+        }
         (
             "int" | "coin" | "address" | "cell" | "slice" | "builder",
             Value::Nullable { value: Some(v), .. },
@@ -3552,6 +3589,35 @@ fn call_open_paren(expr: &str) -> Option<usize> {
     None
 }
 
+/// Apply a frame's type-parameter substitution to a type: every type
+/// parameter it names is replaced, at any depth (`T` → `coin`,
+/// `Box<T>` → `Box<coin>`, `T?` → `coin?`).
+fn substitute_type(ty: &str, subst: &HashMap<String, String>) -> String {
+    let ty = ty.trim();
+    if subst.is_empty() {
+        return ty.to_string();
+    }
+    let mut out = String::with_capacity(ty.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        match subst.get(word.as_str()) {
+            Some(concrete) => out.push_str(concrete),
+            None => out.push_str(word),
+        }
+        word.clear();
+    };
+    for c in ty.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// The explicit type arguments of a call (`max<coin>(120, 300)` →
 /// `["coin"]`); empty for a call without them.
 fn call_type_args(expr: &str) -> Vec<String> {
@@ -3967,25 +4033,24 @@ fn parse_slice_literal(expr: &str) -> Option<Value> {
 /// return the type name plus a `Vec<(field_name, value_expr)>`.
 ///
 /// The type name must be a simple identifier starting with an upper-
-/// case letter (Tolk convention — `Point`, `Coord`, etc.).  Each field
-/// entry must have the shape `<simple-ident>: <expr>` separated by
-/// top-level commas.  Returns `None` for non-struct-shaped input.
+/// case letter (Tolk convention — `Point`, `Coord`, etc.), optionally
+/// instantiated with type arguments (`Box<int>`), which the returned
+/// name keeps: each instantiation of a generic struct is a type of its
+/// own.  Each field entry must have the shape `<simple-ident>: <expr>`
+/// separated by top-level commas.  Returns `None` for non-struct-shaped
+/// input.
 fn parse_struct_literal(expr: &str) -> Option<(String, Vec<(String, String)>)> {
     let expr = expr.trim();
     let brace_open = expr.find('{')?;
     if !expr.ends_with('}') {
         return None;
     }
-    // Strip a generic-instantiation suffix (`Box<int> { ... }` →
-    // `Box`) so the recorder registers the literal under the bare
-    // type name — same convention as the function-name resolver, so
-    // `value_to_record` can look the type id up by the canonical
-    // `Box`/`Pair`/`Status` etc.  See `strip_generic_args`.
-    let type_name = strip_generic_args(expr[..brace_open].trim()).to_string();
-    if type_name.is_empty() || !is_simple_identifier(&type_name) {
+    let type_name = expr[..brace_open].trim().to_string();
+    let bare = strip_generic_args(&type_name);
+    if bare.is_empty() || !is_simple_identifier(bare) {
         return None;
     }
-    let first = type_name.chars().next().unwrap();
+    let first = bare.chars().next().unwrap();
     if !first.is_uppercase() {
         return None;
     }
@@ -4093,6 +4158,19 @@ fun main(): int {
         assert_eq!(call_type_args(" max<int>(3, 5) "), vec!["int"]);
         assert!(call_type_args("compute()").is_empty());
         assert!(call_type_args("a < b").is_empty());
+        let subst: HashMap<String, String> = [("T".to_string(), "coin".to_string())].into();
+        assert_eq!(substitute_type("T", &subst), "coin");
+        assert_eq!(substitute_type(" Box<T> ", &subst), "Box<coin>");
+        assert_eq!(substitute_type("T?", &subst), "coin?");
+        assert_eq!(
+            substitute_type("Tuple<T, Text>", &subst),
+            "Tuple<coin, Text>"
+        );
+        assert_eq!(substitute_type("int", &HashMap::new()), "int");
+        assert_eq!(
+            parse_struct_literal("Box<int> { value: 7 }").map(|(name, _)| name),
+            Some("Box<int>".to_string())
+        );
     }
 
     /// A cell renders its items in store order (an int as itself, coins

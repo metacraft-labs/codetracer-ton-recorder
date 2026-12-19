@@ -3119,19 +3119,37 @@ fn test_generics_test_via_ct_print_full() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    // The generic helper `max<T>` registers under the bare name `max`
-    // (recorder strips `<...>`); same for `take_box` (no generics in
-    // its name).  All four user functions plus `main` show up, under
-    // the `<toplevel>` root the writer's `start` registers — see the
-    // "`<toplevel>` root frame" note above.
+    // The generic helpers `max<T>` and `max_or_zero<T>` register under
+    // their bare names (recorder strips `<...>`); `take_box` has no
+    // generics in its name.  The user functions plus `main` show up in
+    // first-call order, under the `<toplevel>` root the writer's
+    // `start` registers — see the "`<toplevel>` root frame" note above.
     assert_eq!(
         functions,
-        vec!["<toplevel>", "main", "compute", "max", "take_box"]
+        vec![
+            "<toplevel>",
+            "main",
+            "compute",
+            "max",
+            "max_or_zero",
+            "take_box"
+        ]
     );
 
     let counts = &doc["counts"];
-    // 5 program calls + the `<toplevel>` root frame.
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    // Step inventory:
+    //   1 `<toplevel>` start step + 1 `main` dispatch step
+    //   compute: 9 bindings (x, y, fee, floor, b, cb, z, total) and
+    //            its return = 9
+    //   max<int>(3, 5), max<coin>(120, 300): winner, if, `winner = b`,
+    //            return = 4 each
+    //   max<int>(50, 50), max<T>(120, 0): winner, if, return = 3 each
+    //   max_or_zero: r, return = 2
+    //   take_box: return = 1
+    //   = 2 + 9 + 8 + 6 + 2 + 1 = 28
+    assert_eq!(counts["steps"].as_u64(), Some(28), "steps; counts={counts}");
+    // 7 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(8), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -3139,13 +3157,16 @@ fn test_generics_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
+    // 28 steps + 8 call_entry + 8 call_exit = 44 events.
+    assert_eq!(events.len(), 44, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // Two distinct `max<int>` invocations + one `max<coin>` invocation
-    // + one `take_box` invocation + the outer `compute()` dispatch = 5
-    // entries, nested in the `<toplevel>` root frame.  Each `max` body
-    // walks the if/else once; the entry order is "compute, then each
-    // call as it appears in source".
+    // + `max_or_zero<coin>` with its nested `max<T>` + one `take_box`
+    // invocation + the outer `compute()` dispatch = 7 entries, nested in
+    // the `<toplevel>` root frame.  Each `max` body walks the if/else
+    // once; the entry order is "compute, then each call as it appears
+    // in source".
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
@@ -3153,6 +3174,8 @@ fn test_generics_test_via_ct_print_full() {
             "compute".to_string(),
             "max".to_string(),
             "max".to_string(),
+            "max".to_string(),
+            "max_or_zero".to_string(),
             "max".to_string(),
             "take_box".to_string(),
         ],
@@ -3163,6 +3186,8 @@ fn test_generics_test_via_ct_print_full() {
             "max".to_string(),
             "max".to_string(),
             "max".to_string(),
+            "max".to_string(),
+            "max_or_zero".to_string(),
             "take_box".to_string(),
             "compute".to_string(),
             "<toplevel>".to_string(),
@@ -3218,11 +3243,22 @@ fn test_generics_test_via_ct_print_full() {
             var("winner", "Int", "coin"),
             // back in compute(): fee.
             var("fee", "Int", "coin"),
-            // Box<int> literal lifts to Struct (NOT erased).
-            var("b", "Struct", "Box"),
+            // max_or_zero<coin>(120): its formal, then the nested
+            // max<T>(a, 0) runs as max<coin> (winner stays a), then r.
+            var("a", "Int", "coin"),
+            var("a", "Int", "coin"),
+            var("b", "Int", "coin"),
+            var("winner", "Int", "coin"),
+            var("r", "Int", "coin"),
+            // back in compute(): floor.
+            var("floor", "Int", "coin"),
+            // Each Box literal lifts to a Struct of its instantiation
+            // (NOT erased).
+            var("b", "Struct", "Box<int>"),
+            var("cb", "Struct", "Box<coin>"),
             // take_box body just returns box.value; the formal
             // `box` binds to the Box struct as its parameter step.
-            var("box", "Struct", "Box"),
+            var("box", "Struct", "Box<int>"),
             // back in compute(): z (helper return), total.
             var("z", "Int", "int"),
             var("total", "Int", "int"),
@@ -3239,7 +3275,8 @@ fn test_generics_test_via_ct_print_full() {
     assert_eq!(box_fields[0]["i"].as_i64(), Some(7));
 
     // ----- Return values ----------------------------------------------
-    // First max -> 5; second max -> 50; max<coin> -> 300; take_box -> 7;
+    // First max -> 5; second max -> 50; max<coin> -> 300; the nested
+    // max<coin>(120, 0) -> 120 and max_or_zero -> 120; take_box -> 7;
     // compute -> 5+50+7 = 62.
     let returns: Vec<(String, i64)> = program_call_exits(&doc)
         .iter()
@@ -3258,6 +3295,8 @@ fn test_generics_test_via_ct_print_full() {
             ("max".into(), 5),
             ("max".into(), 50),
             ("max".into(), 300),
+            ("max".into(), 120),
+            ("max_or_zero".into(), 120),
             ("take_box".into(), 7),
             ("compute".into(), 62),
         ],
@@ -5594,8 +5633,10 @@ fn test_match_test_branch_selection() {
 /// `max<coin>`: each call's formals, its `T`-typed local `winner` and
 /// its return value carry the instantiated type (`int` Ints for
 /// `max<int>`, `coin` Ints for `max<coin>`) instead of one erased `T`,
-/// and the generic struct `Box<int>` surfaces as a `Box` Struct whose
-/// field is an `int`.
+/// also when a generic caller passes its own `T` on (`max<T>(a, 0)`
+/// inside `max_or_zero<coin>`).  Each instantiation of the generic
+/// struct is a Struct type of its own: `Box<int>` with an `int` field,
+/// `Box<coin>` with a `coin` field.
 #[test]
 fn test_generics_test_monomorphised_value_kinds() {
     let Some((doc, _)) = record_and_dump_full(
@@ -5611,6 +5652,8 @@ fn test_generics_test_monomorphised_value_kinds() {
         ("int", 3, 5, 5),
         ("int", 50, 50, 50),
         ("coin", 120, 300, 300),
+        // `max<T>(a, 0)` inside `max_or_zero<coin>(120)`.
+        ("coin", 120, 0, 120),
     ];
     let calls = call_entries_of(&doc, "max");
     assert_eq!(calls.len(), expected.len(), "max calls");
@@ -5648,12 +5691,48 @@ fn test_generics_test_monomorphised_value_kinds() {
         assert_eq!(ret, int(result, ty), "max<{ty}>({a}, {b}) return");
     }
 
+    // `max_or_zero<coin>(120)`: its formal, its `T` local and its return
+    // are coins, and so is `floor`, which binds the result.
+    let outer = call_entries_of(&doc, "max_or_zero");
+    assert_eq!(outer.len(), 1, "max_or_zero calls");
+    assert_eq!(
+        named_types(&doc, &outer[0]["args"][0]["value"]),
+        int(120, "coin"),
+        "max_or_zero<coin>(120) formal"
+    );
+    let rs: Vec<serde_json::Value> = frame_steps(&doc, outer[0])
+        .iter()
+        .filter_map(|s| step_var(s, "r"))
+        .map(|v| named_types(&doc, v))
+        .collect();
+    assert_eq!(rs, vec![int(120, "coin")], "max_or_zero<coin>: r");
+    assert_eq!(
+        named_types(&doc, &call_exit_of(&doc, outer[0])["return_value"]),
+        int(120, "coin"),
+        "max_or_zero<coin> return"
+    );
+
+    let bound = |name: &str| -> Vec<serde_json::Value> {
+        events_of_kind(&doc, "step")
+            .into_iter()
+            .filter_map(|s| step_var(s, name))
+            .map(|v| named_types(&doc, v))
+            .collect()
+    };
+    assert_eq!(bound("floor"), vec![int(120, "coin")], "floor: coin");
+
+    let boxed = |field: serde_json::Value, ty: &str| serde_json::json!({"kind": "Struct", "field_values": [field], "type": ty});
     let take_box = call_entries_of(&doc, "take_box");
     assert_eq!(take_box.len(), 1, "take_box calls");
     assert_eq!(
         named_types(&doc, &take_box[0]["args"][0]["value"]),
-        serde_json::json!({"kind": "Struct", "field_values": [int(7, "int")], "type": "Box"}),
+        boxed(int(7, "int"), "Box<int>"),
         "Box<int> argument"
+    );
+    assert_eq!(
+        bound("cb"),
+        vec![boxed(int(120, "coin"), "Box<coin>")],
+        "Box<coin> is a type of its own"
     );
 }
 
@@ -5746,7 +5825,7 @@ fn test_variant_constructors_test_value_kinds_present() {
 
     assert_eq!(
         bound("boxed"),
-        vec![serde_json::json!({"kind": "Struct", "field_values": [int(30)], "type": "Box"})],
+        vec![serde_json::json!({"kind": "Struct", "field_values": [int(30)], "type": "Box<int>"})],
         "Box<int> is a struct"
     );
 }

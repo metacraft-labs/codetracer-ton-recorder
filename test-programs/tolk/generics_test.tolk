@@ -16,11 +16,15 @@
 //   * the generic helper registers under the bare name `max` (the
 //     `<T>` is stripped at registration so monomorphised call sites
 //     find it),
-//   * `Box<T>` registers as `Box` for the same reason,
 //   * each monomorphised instantiation surfaces with the value kind
 //     of its type argument on both formals, the `T`-typed local and
 //     the return value: `max<int>` works on `int`s, `max<coin>` on
-//     `coin`s — NOT erased to a single T placeholder.
+//     `coin`s — NOT erased to a single T placeholder,
+//   * a generic function that passes its own `T` on (`max<T>(a, 0)`
+//     inside `max_or_zero<coin>`) instantiates the callee with the
+//     caller's type argument, `coin`,
+//   * each instantiation of the generic struct is a type of its own,
+//     named by its type argument: `Box<int>`, `Box<coin>`.
 
 struct Box<T> {
     value: T;
@@ -34,6 +38,11 @@ fun max<T>(a: T, b: T): T {
     return winner;
 }
 
+fun max_or_zero<T>(a: T): T {
+    var r: T = max<T>(a, 0);
+    return r;
+}
+
 fun take_box(box: Box<int>): int {
     return box.value;
 }
@@ -42,7 +51,9 @@ fun compute(): int {
     var x: int = max<int>(3, 5);
     var y: int = max<int>(50, 50);
     var fee: coin = max<coin>(120, 300);
+    var floor: coin = max_or_zero<coin>(120);
     var b: Box<int> = Box<int> { value: 7 };
+    var cb: Box<coin> = Box<coin> { value: floor };
     var z: int = take_box(b);
     var total: int = x + y + z;
     return total;
