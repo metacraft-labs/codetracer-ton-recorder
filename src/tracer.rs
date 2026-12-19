@@ -266,6 +266,11 @@ enum Value {
     /// of type `tuple`, the trace format's ordered collection, since
     /// unlike a tensor its length is not part of its type.
     TvmTuple(Vec<Value>),
+    /// The outcome of a TON call that raised a TVM exception, already
+    /// on the trace as an `Error` io_event: there is no value.  Never
+    /// stored or recorded; `eval_expr_to_value` turns it into `None`,
+    /// as it does for a failed TVM arithmetic evaluation.
+    Missing,
     /// Tolk struct literal — emitted as `ValueRecord::Struct`.  The
     /// type name is needed so we can `ensure_type_id` the right
     /// `TypeKind::Struct`; field names are kept for `p.field` access.
@@ -923,6 +928,15 @@ impl TolkTracer {
                 let type_id = self.ensure_type_id_of_kind(TypeKind::None, "null");
                 ValueRecord::None { type_id }
             }
+            // Never stored (see `Value::Missing`); should one reach the
+            // trace, it says so rather than passing for a value.
+            Value::Missing => {
+                let type_id = self.ensure_type_id_of_kind(TypeKind::None, "null");
+                ValueRecord::Error {
+                    msg: "no value: the expression raised a TVM exception".to_string(),
+                    type_id,
+                }
+            }
             Value::Nullable { inner, value } => {
                 let type_id = self.ensure_type_id_of_kind(TypeKind::Variant, &format!("{inner}?"));
                 let (discriminator, contents) = match value {
@@ -1402,7 +1416,10 @@ impl TolkTracer {
         // share syntax (a top-level `.` for method chains, parenthesised
         // arg lists, etc.) and would otherwise be misclassified.
         if let Some(v) = self.try_eval_ton_call(expr, env, source_path, func_map)? {
-            return Ok(Some(v));
+            return Ok(match v {
+                Value::Missing => None,
+                v => Some(v),
+            });
         }
 
         // 1. Struct literal: `Type { f: v, g: w }`.  A generic struct's
@@ -2203,7 +2220,9 @@ impl TolkTracer {
                 // receiver, when a local, is updated in the env),
                 // `size()` counts the items and `get<T>(i)` reads one.
                 // TVM refuses an index past the end with a range-check
-                // error (exit code 5), and so does the recorder.
+                // error (exit code 5); the recorder reports it like any
+                // other TVM exception, as an `Error` io_event tagged
+                // `"tvm_exception"`, and the read yields no value.
                 "push" | "size" | "get" if matches!(base, Value::TvmTuple(_)) => {
                     let Value::TvmTuple(mut items) = base else {
                         unreachable!("guarded by the match arm");
@@ -2231,12 +2250,22 @@ impl TolkTracer {
                                 .and_then(|i| items.get(i).cloned());
                             match item {
                                 Some(v) => Ok(Some(v)),
-                                None => Err(eyre!(
-                                    "{expr}: index {} is past the end of a tuple of length {} \
-                                     (TVM range check error, exit code 5)",
-                                    index.map_or_else(|| arg_strs.join(", "), |i| i.to_string()),
-                                    items.len()
-                                )),
+                                None => {
+                                    let message = format!(
+                                        "{expr}: index {} is past the end of a tuple of length {} \
+                                         (range check error, exit code 5)",
+                                        index
+                                            .map_or_else(|| arg_strs.join(", "), |i| i.to_string()),
+                                        items.len()
+                                    );
+                                    TraceWriter::register_special_event(
+                                        &mut *self.writer,
+                                        EventLogKind::Error,
+                                        "tvm_exception",
+                                        &message,
+                                    );
+                                    Ok(Some(Value::Missing))
+                                }
                             }
                         }
                     };

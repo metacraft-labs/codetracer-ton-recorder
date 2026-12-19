@@ -6852,9 +6852,11 @@ fn test_trace_program_records_in_the_default_context() {
 }
 
 /// Reading a TVM `tuple` past its end is TVM's range-check error (exit
-/// code 5).  The recorder refuses it with an error naming the call, the
-/// index and the tuple's length, rather than recording a value the
-/// program never had.
+/// code 5).  The recorder reports it like any other TVM exception: an
+/// `Error` io_event tagged `tvm_exception`, raised at the step of the
+/// statement that read it, whose text names the call, the index, the
+/// tuple's length and the exit code.  The read yields no value, so its
+/// binding is never recorded, and the recording still completes.
 #[test]
 fn test_tuple_get_past_the_end_is_a_range_check_error() {
     use codetracer_ton_recorder::tracer::TolkTracer;
@@ -6864,7 +6866,7 @@ fn test_tuple_get_past_the_end_is_a_range_check_error() {
     items.push(7);
     var first: int = items.get<int>(0);
     var missing: int = items.get<int>(1);
-    return first + missing;
+    return first;
 }
 
 fun main(): int {
@@ -6873,16 +6875,58 @@ fun main(): int {
 ";
     let tmp_dir = tempfile::tempdir().expect("tempdir");
     let source_path = tmp_dir.path().join("tuple_range.tolk");
-    let out_dir = tmp_dir.path().join("traces");
-    let err = TolkTracer::trace_program(&source_path, SOURCE, &out_dir)
-        .expect_err("get<int>(1) on a one-item tuple must fail")
-        .to_string();
-    assert!(
-        err.contains(
+    std::fs::write(&source_path, SOURCE).expect("write the program");
+    let Some((doc, _)) = record_with_and_dump_full(
+        "test_tuple_get_past_the_end_is_a_range_check_error",
+        source_path.to_str().expect("utf-8 path"),
+        |src, out| TolkTracer::trace_program(src, SOURCE, out),
+    ) else {
+        return;
+    };
+
+    let steps = events_of_kind(&doc, "step");
+    let io: Vec<(&str, &str, &str, i64)> = events_of_kind(&doc, "io")
+        .into_iter()
+        .map(|e| {
+            let step_id = e["step_id"].as_i64().expect("step_id");
+            let step = steps
+                .iter()
+                .find(|s| s["step_index"].as_i64() == Some(step_id))
+                .unwrap_or_else(|| panic!("no step {step_id} for {e}"));
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+                step["line"].as_i64().expect("line"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![(
+            "Error",
+            "tvm_exception",
             "items.get<int>(1): index 1 is past the end of a tuple of length 1 \
-             (TVM range check error, exit code 5)"
-        ),
-        "{err}"
+             (range check error, exit code 5)",
+            line_of(&source_path, "var missing: int"),
+        )],
+    );
+    let bound: Vec<&str> = steps
+        .iter()
+        .flat_map(|s| s["vars"].as_array().into_iter().flatten())
+        .map(|v| v["varname"].as_str().expect("varname"))
+        .collect();
+    assert_eq!(
+        bound,
+        vec!["items", "items", "first"],
+        "`missing` has no value"
+    );
+    let compute = call_entries_of(&doc, "compute");
+    assert_eq!(compute.len(), 1, "compute calls");
+    assert_eq!(
+        call_exit_of(&doc, compute[0])["return_value"]["i"],
+        7,
+        "compute returns `first`"
     );
 }
 
