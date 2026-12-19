@@ -6548,6 +6548,69 @@ fn test_tvm_primitives_test_context_values() {
     assert_eq!(observed(&doc), expected(&other), "second context");
 }
 
+/// `record_with_context` refuses a contract context the recorder cannot
+/// carry before it writes anything: a balance or message value above
+/// `i64::MAX`, or a negative account id, which TVM would read back as an
+/// unsigned number outside the recorder's 64-bit values.  The error
+/// names the field and the output directory is never created.
+#[test]
+fn test_record_with_context_rejects_out_of_range_values() {
+    use codetracer_ton_recorder::recorder::record_with_context;
+    use codetracer_ton_recorder::tvm::{ContractContext, StdAddress};
+
+    let cases = [
+        (
+            "balance = 9223372036854775808",
+            ContractContext {
+                balance: i64::MAX as u64 + 1,
+                ..ContractContext::default()
+            },
+        ),
+        (
+            "msg_value = 9223372036854775808",
+            ContractContext {
+                msg_value: i64::MAX as u64 + 1,
+                ..ContractContext::default()
+            },
+        ),
+        (
+            "address.hash = -48879",
+            ContractContext {
+                address: StdAddress {
+                    workchain: 0,
+                    hash: -0xBEEF,
+                },
+                ..ContractContext::default()
+            },
+        ),
+        (
+            "sender.hash = -1",
+            ContractContext {
+                sender: StdAddress {
+                    workchain: 0,
+                    hash: -1,
+                },
+                ..ContractContext::default()
+            },
+        ),
+    ];
+    let source_path = test_programs_dir().join("tvm_primitives_test.tolk");
+    for (field, context) in cases {
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = tmp_dir.path().join("traces");
+        let want = format!("{field} is outside 0..=9223372036854775807");
+        let err = record_with_context(&source_path, &out_dir, context)
+            .expect_err(&want)
+            .to_string();
+        assert!(err.contains(&want), "want {want:?}, got {err:?}");
+        assert!(
+            !out_dir.exists(),
+            "{field}: nothing may be written, found {:?}",
+            std::fs::read_dir(&out_dir).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        );
+    }
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================

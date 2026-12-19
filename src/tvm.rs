@@ -155,9 +155,11 @@ fn extract_int_from_stack_value(value: &RcStackValue) -> Result<i64> {
 // Contract context (continuation register c7)
 // ---------------------------------------------------------------------------
 
-/// A standard internal address: a workchain and an account id.  The
-/// account id is a 256-bit hash; the recorder keeps the low 63 bits,
-/// which is all its addresses use.
+/// A standard internal address: a workchain and an account id.  TON's
+/// account id is an unsigned 256-bit number; `hash` holds the ids
+/// `0..=i64::MAX` (every bit above the low 63 clear), which TVM reads
+/// back as the same number.  [`ContractContext::validate`] refuses a
+/// negative `hash`, which would read back as a different one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StdAddress {
     pub workchain: i8,
@@ -177,6 +179,11 @@ impl StdAddress {
 /// and address, and the incoming message's value and sender.  A
 /// message hook's arguments come from the same values (see the
 /// tracer's `synthesize_entry_args`).
+///
+/// TVM reads the balance, the message value and each account id back
+/// as unsigned numbers, and the recorder carries every value in an
+/// `i64`, so each of them must lie in `0..=i64::MAX`; see
+/// [`ContractContext::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractContext {
     /// Unix time of the transaction (`NOW`).
@@ -241,6 +248,34 @@ impl ContextParam {
 }
 
 impl ContractContext {
+    /// Check that TVM can hand every value of this context back to the
+    /// recorder unchanged: the balance, the message value and both
+    /// account ids must lie in `0..=i64::MAX`.  TVM reads them as
+    /// unsigned numbers, so a larger value, or a negative account id
+    /// (stored as its two's-complement bits), would come back as a
+    /// number outside the recorder's `i64` values.  The error names
+    /// the first field out of range.
+    pub fn validate(&self) -> Result<()> {
+        let out_of_range = |field: &str, value: &dyn std::fmt::Display| {
+            eyre!(
+                "contract context: {field} = {value} is outside 0..={}, \
+                 the values TVM can hand back to the recorder",
+                i64::MAX
+            )
+        };
+        for (field, value) in [("balance", self.balance), ("msg_value", self.msg_value)] {
+            if i64::try_from(value).is_err() {
+                return Err(out_of_range(field, &value));
+            }
+        }
+        for (field, address) in [("address.hash", self.address), ("sender.hash", self.sender)] {
+            if address.hash < 0 {
+                return Err(out_of_range(field, &address.hash));
+            }
+        }
+        Ok(())
+    }
+
     /// This context as TVM's c7 contents (the TON v11 layout, which
     /// carries the incoming message's parameters).
     fn smc_info(&self) -> Result<SmcInfoTonV11> {
@@ -265,8 +300,10 @@ impl ContractContext {
     /// Run `param`'s instructions on TVM with this context in c7 and
     /// return the integers they leave on the stack, bottom first: the
     /// value itself for `Now` / `Balance` / `MsgValue`, the workchain
-    /// and the account id for an address.
+    /// and the account id for an address.  A context that fails
+    /// [`ContractContext::validate`] is refused before TVM runs.
     pub fn read(&self, param: ContextParam) -> Result<Vec<i64>> {
+        self.validate()?;
         let code = TvmProgram {
             bytes: param.code().to_vec(),
         }
@@ -849,6 +886,101 @@ mod tests {
         );
         assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![0, 42]);
         assert_eq!(ctx.read(ContextParam::MsgValue).unwrap(), vec![777_000_000]);
+    }
+
+    /// TVM reads a balance, a message value and an account id back as
+    /// unsigned numbers, and the recorder carries each in an `i64`.  A
+    /// context holding one it cannot carry (a balance or message value
+    /// above `i64::MAX`, a negative account id) is refused before TVM
+    /// runs, whichever value is read, with an error naming the field.
+    #[test]
+    fn test_context_rejects_values_out_of_range() {
+        let too_big = i64::MAX as u64 + 1;
+        let cases = [
+            (
+                "balance = 9223372036854775808",
+                ContractContext {
+                    balance: too_big,
+                    ..ContractContext::default()
+                },
+            ),
+            (
+                "msg_value = 18446744073709551615",
+                ContractContext {
+                    msg_value: u64::MAX,
+                    ..ContractContext::default()
+                },
+            ),
+            (
+                "address.hash = -1",
+                ContractContext {
+                    address: StdAddress {
+                        workchain: 0,
+                        hash: -1,
+                    },
+                    ..ContractContext::default()
+                },
+            ),
+            (
+                "sender.hash = -9223372036854775808",
+                ContractContext {
+                    sender: StdAddress {
+                        workchain: -1,
+                        hash: i64::MIN,
+                    },
+                    ..ContractContext::default()
+                },
+            ),
+        ];
+        for (field, ctx) in cases {
+            let want = format!("{field} is outside 0..=9223372036854775807");
+            let err = ctx.validate().expect_err(&want).to_string();
+            assert!(err.contains(&want), "validate: want {want:?}, got {err:?}");
+            for param in [
+                ContextParam::Now,
+                ContextParam::Balance,
+                ContextParam::MsgValue,
+                ContextParam::MyAddress,
+                ContextParam::Sender,
+            ] {
+                let err = ctx.read(param).expect_err(&want).to_string();
+                assert!(
+                    err.contains(&want),
+                    "read({param:?}): want {want:?}, got {err:?}"
+                );
+            }
+        }
+    }
+
+    /// The largest values the recorder carries are accepted and read
+    /// back exactly.
+    #[test]
+    fn test_context_reads_the_largest_values() {
+        let ctx = ContractContext {
+            now: u32::MAX,
+            balance: i64::MAX as u64,
+            msg_value: i64::MAX as u64,
+            address: StdAddress {
+                workchain: 0,
+                hash: i64::MAX,
+            },
+            sender: StdAddress {
+                workchain: -1,
+                hash: 0,
+            },
+        };
+        assert!(ctx.validate().is_ok());
+        assert_eq!(
+            ctx.read(ContextParam::Now).unwrap(),
+            vec![i64::from(u32::MAX)]
+        );
+        assert_eq!(ctx.read(ContextParam::Balance).unwrap(), vec![i64::MAX]);
+        assert_eq!(ctx.read(ContextParam::MsgValue).unwrap(), vec![i64::MAX]);
+        assert_eq!(
+            ctx.read(ContextParam::MyAddress).unwrap(),
+            vec![0, i64::MAX]
+        );
+        assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![-1, 0]);
     }
 
     /// The recorder's default context reads back as the documented

@@ -478,12 +478,16 @@ impl TolkTracer {
     ///    and `trace_paths.json` to `out_dir`.
     ///
     /// `context` is the contract context installed in TVM's c7 register.
+    /// One that fails [`crate::tvm::ContractContext::validate`] is
+    /// refused before anything is written.
     pub fn trace_program(
         source_path: &Path,
         source_code: &str,
         out_dir: &Path,
         context: crate::tvm::ContractContext,
     ) -> Result<()> {
+        context.validate()?;
+
         // -- 1. Parse the Tolk source.  Cross-file fixtures use
         // `import "<path>";` to pull in helper modules; those are
         // loaded recursively (each imported file is parsed once,
