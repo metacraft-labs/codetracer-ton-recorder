@@ -15,6 +15,8 @@
 //     to the lazily-registered `coin` slot (NOT the generic `int`
 //     type_id) so consumers can route on the type before formatting
 //     the value as nanoton / TON.
+//   * a `coin` local stays a `coin` when it is assigned again, and a
+//     `coin` returned by a function declared `: int` is an `int`.
 //
 // The handler's body seeds the message slice with a single int
 // payload (the sender address hash) and then reads it back via
@@ -26,10 +28,19 @@ fun handle_message(myBalance: coin, msgValue: coin, msgFull: cell, msgBody: slic
     var sender_slice: slice = msgFull.beginParse();
     var sender: address = sender_slice.loadAddress();
     var combined: int = myBalance + msgValue;
+    var budget: coin = msgValue;
+    budget = 250;
+    var fee: int = fee_of(budget);
     return combined;
 }
 
 fun onInternalMessage(myBalance: coin, msgValue: coin, msgFull: cell, msgBody: slice): int {
     var processed: int = handle_message(myBalance, msgValue, msgFull, msgBody);
     return processed;
+}
+
+// A `coin` passed where an `int` is declared is an `int`: the return
+// value takes the declared return type, as a binding takes its own.
+fun fee_of(amount: coin): int {
+    return amount;
 }

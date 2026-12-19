@@ -2811,7 +2811,7 @@ fn test_variant_constructors_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(25), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(27), "steps; counts={counts}");
     // 7 program calls + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(8), "calls; counts={counts}");
     assert_eq!(
@@ -2821,8 +2821,8 @@ fn test_variant_constructors_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 25 steps + 8 call_entry + 8 call_exit = 41 events.
-    assert_eq!(events.len(), 41, "events.len()");
+    // 27 steps + 8 call_entry + 8 call_exit = 43 events.
+    assert_eq!(events.len(), 43, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2890,11 +2890,14 @@ fn test_variant_constructors_test_via_ct_print_full() {
             ("f".into(), "Int".into()),
             // dispatch_optional: bonus_for(3) binds its formal, the
             // `int?` result lands in `hit`; bonus_for(1) likewise into
-            // `miss`; then the Box<int> struct.
+            // `miss`; `later` copies `miss` and is assigned 12, an `int?`
+            // both times; then the Box<int> struct.
             ("level".into(), "Int".into()),
             ("hit".into(), "Variant".into()),
             ("level".into(), "Int".into()),
             ("miss".into(), "Variant".into()),
+            ("later".into(), "Variant".into()),
+            ("later".into(), "Variant".into()),
             ("boxed".into(), "Struct".into()),
             // back in compute: o = dispatch_optional(); total.
             ("o".into(), "Int".into()),
@@ -4022,23 +4025,31 @@ fn test_address_coins_test_via_ct_print_full() {
     // Function-table population order: `<toplevel>` is the call tree's
     // root, registered by the writer's `start` (see the "`<toplevel>`
     // root frame" note above).  `onInternalMessage` is the entry-point
-    // hook, called first, and `handle_message` is its single delegate.
+    // hook, called first, `handle_message` is its single delegate, and
+    // `fee_of` is called from `handle_message`.
     assert_eq!(
         functions,
-        vec!["<toplevel>", "onInternalMessage", "handle_message"]
+        vec![
+            "<toplevel>",
+            "onInternalMessage",
+            "handle_message",
+            "fee_of"
+        ]
     );
 
     let counts = &doc["counts"];
     // Step inventory:
     //   1 `<toplevel>` start step
     //   1 onInternalMessage first body line (the handle_message call)
-    //   4 handle_message body (sender_slice, sender, combined, return)
+    //   7 handle_message body (sender_slice, sender, combined, budget,
+    //     `budget = 250`, fee, return)
+    //   1 fee_of body (return)
     //   1 onInternalMessage return-line (processed)
-    //   = 7
-    assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    // Three calls: the `<toplevel>` root frame, onInternalMessage and
-    // handle_message.
-    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    //   = 11
+    assert_eq!(counts["steps"].as_u64(), Some(11), "steps; counts={counts}");
+    // Four calls: the `<toplevel>` root frame, onInternalMessage,
+    // handle_message and fee_of.
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -4046,8 +4057,8 @@ fn test_address_coins_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 7 steps + 3 call_entry + 3 call_exit = 13 events.
-    assert_eq!(events.len(), 13, "events.len()");
+    // 11 steps + 4 call_entry + 4 call_exit = 19 events.
+    assert_eq!(events.len(), 19, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -4055,12 +4066,14 @@ fn test_address_coins_test_via_ct_print_full() {
         vec![
             "<toplevel>".to_string(),
             "onInternalMessage".to_string(),
-            "handle_message".to_string()
+            "handle_message".to_string(),
+            "fee_of".to_string()
         ],
     );
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
+            "fee_of".to_string(),
             "handle_message".to_string(),
             "onInternalMessage".to_string(),
             "<toplevel>".to_string()
@@ -4177,6 +4190,12 @@ fn test_address_coins_test_via_ct_print_full() {
             ("sender".into(), "Struct".into()),
             // combined: myBalance + msgValue (coin + coin -> Int).
             ("combined".into(), "Int".into()),
+            // budget: a coin, then assigned 250 (still a coin).
+            ("budget".into(), "Int".into()),
+            ("budget".into(), "Int".into()),
+            // fee_of's formal, then its result bound to `fee`.
+            ("amount".into(), "Int".into()),
+            ("fee".into(), "Int".into()),
             // back in onInternalMessage body.
             ("processed".into(), "Int".into()),
         ],
@@ -4239,7 +4258,9 @@ fn test_address_coins_test_via_ct_print_full() {
     assert_eq!(
         returns,
         vec![
-            // handle_message returns combined ...
+            // fee_of returns its formal as the int it declares ...
+            ("fee_of".into(), "Int".into(), Some(250)),
+            // ... handle_message returns combined ...
             ("handle_message".into(), "Int".into(), Some(2_000_000_000)),
             // ... and onInternalMessage returns what it processed.
             (
@@ -5033,6 +5054,38 @@ fn test_address_coins_test_typed_value_kinds() {
     let combined = find_var_value(&doc, "combined", "Int");
     assert_eq!(combined["i"].as_i64(), Some(2_000_000_000));
     assert_eq!(type_name_of(&doc, &combined), "int");
+
+    // Every value bound to `name`, in step order, with type names.
+    let bound = |name: &str| -> Vec<serde_json::Value> {
+        events_of_kind(&doc, "step")
+            .into_iter()
+            .filter_map(|s| step_var(s, name))
+            .map(|v| named_types(&doc, v))
+            .collect()
+    };
+    let typed = |i: i64, ty: &str| serde_json::json!({"kind": "Int", "i": i, "type": ty});
+    // `var budget: coin = msgValue; budget = 250;`: the reassigned local
+    // keeps the `coin` type it declares.
+    assert_eq!(
+        bound("budget"),
+        vec![typed(1_000_000_000, "coin"), typed(250, "coin")],
+        "budget: coin, before and after `budget = 250`"
+    );
+    // `fee_of(amount: coin): int` returns its `coin` formal as the `int`
+    // it declares, and `var fee: int` binds an `int`.
+    let fee_of = call_entries_of(&doc, "fee_of");
+    assert_eq!(fee_of.len(), 1, "one fee_of call");
+    assert_eq!(
+        named_types(&doc, &fee_of[0]["args"][0]["value"]),
+        typed(250, "coin"),
+        "fee_of(amount: coin) actual"
+    );
+    assert_eq!(
+        named_types(&doc, &call_exit_of(&doc, fee_of[0])["return_value"]),
+        typed(250, "int"),
+        "fee_of returns the int it declares"
+    );
+    assert_eq!(bound("fee"), vec![typed(250, "int")], "fee: int");
 }
 
 /// `match (status) { Pending => ...; Active(n) => ...; Failed(reason) =>
@@ -5582,8 +5635,9 @@ fn test_generics_test_monomorphised_value_kinds() {
 /// discriminator is the constructor and whose contents is the
 /// constructor's Struct; each `int?` value as a Variant of type `int?`
 /// whose discriminator names its case — `int` with the Int as
-/// contents, or `null` with a `None`.  The generic struct `Box<int>` is
-/// not a union and stays a `Struct`.
+/// contents, or `null` with a `None` — including after the local is
+/// assigned again.  The generic struct `Box<int>` is not a union and
+/// stays a `Struct`.
 #[test]
 fn test_variant_constructors_test_value_kinds_present() {
     let Some((doc, _)) = record_and_dump_full(
@@ -5641,6 +5695,21 @@ fn test_variant_constructors_test_value_kinds_present() {
     });
     assert_eq!(bound("hit"), vec![some.clone()], "hit: int? = 30");
     assert_eq!(bound("miss"), vec![none.clone()], "miss: int? = null");
+    // `var later: int? = miss; later = 12;`: the reassigned local stays
+    // an `int?`, now in its `int` case.
+    assert_eq!(
+        bound("later"),
+        vec![
+            none.clone(),
+            serde_json::json!({
+                "kind": "Variant",
+                "discriminator": "int",
+                "contents": int(12),
+                "type": "int?",
+            }),
+        ],
+        "later: int?, before and after `later = 12`"
+    );
     let returns: Vec<serde_json::Value> = call_entries_of(&doc, "bonus_for")
         .into_iter()
         .map(|e| named_types(&doc, &call_exit_of(&doc, e)["return_value"]))
@@ -5807,7 +5876,8 @@ fn test_arg_passing_test_formals_bound() {
 /// shows exactly what has been stored so far, the finished cell
 /// carries all of it into `unpack`, and each loader there reads back
 /// the kind that was stored: `loadRef().beginParse()` a slice of the
-/// sub-cell, `loadMaybeRef()` the cell and then `null`,
+/// sub-cell, `loadMaybeRef()` a `cell?` holding the cell and then
+/// `null` (whether or not the binding declares `cell?`),
 /// `loadAddress()` the address.
 ///
 /// TVM builders, cells and slices are recorded as `Raw` values typed
@@ -5897,7 +5967,7 @@ fn test_builder_refs_test_cell_slice_payloads() {
     assert_eq!(
         bound("present"),
         vec![maybe_cell("cell", sub)],
-        "s.loadMaybeRef() on the stored cell"
+        "`val present = s.loadMaybeRef()` on the stored cell: a cell? undeclared"
     );
     assert_eq!(
         bound("absent"),

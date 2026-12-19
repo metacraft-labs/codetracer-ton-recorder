@@ -7,8 +7,9 @@
 //                                 when the argument is `null`.
 //   * `storeAddress(<address>)` — append an address.
 //   * `loadRef().beginParse()`  — read the next sub-cell as a slice.
-//   * `loadMaybeRef()`          — read the next maybe-ref: the cell, or
-//                                 `null` for an absent one.
+//   * `loadMaybeRef()`          — read the next maybe-ref as a `cell?`:
+//                                 the cell, or `null` for an absent one,
+//                                 with or without a declared type.
 //   * `loadAddress()`           — read the address back.
 //
 // The recorder writes each Builder/Cell/Slice as a ValueRecord::Raw
@@ -43,7 +44,7 @@ fun unpack(c: cell): int {
     var s: slice = c.beginParse();
     var marker: int = s.loadInt(32);
     var sub_s: slice = s.loadRef().beginParse();
-    var present: cell? = s.loadMaybeRef();
+    val present = s.loadMaybeRef();
     var absent: cell? = s.loadMaybeRef();
     var owner: address = s.loadAddress();
     var inner_val: int = sub_s.loadInt(32);

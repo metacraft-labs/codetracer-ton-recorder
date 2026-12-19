@@ -455,6 +455,13 @@ pub struct TolkTracer {
     /// with `T -> coin`, so its typed locals (`var winner: T = a;`)
     /// resolve `T` to the instantiated type.
     type_substs: Vec<HashMap<String, String>>,
+    /// The declared type of each local of the frames being evaluated,
+    /// innermost last: a formal's or a typed binding's declared type
+    /// (with the frame's substitution applied), or the type an
+    /// untyped binding's first value has (`T?`, `coin`, `address`).
+    /// A later assignment to the local is lifted to it, so `x = 5` on
+    /// an `int?` local records an `int?`, as the declaration did.
+    declared_types: Vec<HashMap<String, String>>,
     /// The contract context installed in TVM's c7 register; `now()`,
     /// `myBalance()`, `myAddress()` and `msgSender()` run the matching
     /// TVM instructions against it.
@@ -520,6 +527,7 @@ impl TolkTracer {
             source_text: Some(source_code.to_string()),
             pending_arm_bindings: Vec::new(),
             type_substs: Vec::new(),
+            declared_types: Vec::new(),
             context,
         };
 
@@ -743,6 +751,23 @@ impl TolkTracer {
         }
 
         Ok(())
+    }
+
+    /// The `ValueRecord` a binding (or a later assignment to it)
+    /// records for `val`: an `Int` takes the type id of the binding's
+    /// declared type when that name is registered (an alias such as
+    /// `type Coins = int` registers none, so it records as `int`);
+    /// every other value records as `value_to_record` gives it.
+    fn binding_record(&mut self, declared: Option<&str>, val: &Value) -> ValueRecord {
+        match val {
+            Value::Int(i) => {
+                let type_id = declared
+                    .and_then(|n| self.type_ids.get(n).copied())
+                    .unwrap_or_else(|| self.type_ids.get("int").copied().unwrap());
+                ValueRecord::Int { i: *i, type_id }
+            }
+            _ => self.value_to_record(val),
+        }
     }
 
     /// Convert a structured `Value` to its on-trace `ValueRecord`
@@ -1084,8 +1109,15 @@ impl TolkTracer {
         // only meaningful for the linear var-binding stream.
         let mut sym_stack = StackTracker::new();
 
+        let formal_types: HashMap<String, String> = func
+            .params
+            .iter()
+            .map(|(name, ty)| (name.clone(), type_subst.get(ty).unwrap_or(ty).clone()))
+            .collect();
         self.type_substs.push(type_subst);
+        self.declared_types.push(formal_types);
         let exit = self.execute_block(source_path, &func.body, func_map, &mut env, &mut sym_stack);
+        self.declared_types.pop();
         let type_subst = self.type_substs.pop().unwrap_or_default();
         let exit = exit?;
         let return_value = match exit {
@@ -1471,16 +1503,17 @@ impl TolkTracer {
                         sym_stack.push(int_val, Some(name.clone()));
                     }
 
-                    let value = match &val {
-                        Value::Int(i) => {
-                            let type_id = declared
-                                .as_deref()
-                                .and_then(|n| self.type_ids.get(n).copied())
-                                .unwrap_or_else(|| self.type_ids.get("int").copied().unwrap());
-                            ValueRecord::Int { i: *i, type_id }
-                        }
-                        _ => self.value_to_record(&val),
-                    };
+                    let value = self.binding_record(declared.as_deref(), &val);
+                    // Remember the local's type for later assignments:
+                    // the declared one, or else the type its first
+                    // value carries.
+                    let local_type = declared.or_else(|| inferred_type_of(&val));
+                    if let Some(frame) = self.declared_types.last_mut() {
+                        match local_type {
+                            Some(t) => frame.insert(name.clone(), t),
+                            None => frame.remove(name),
+                        };
+                    }
                     env.insert(name.clone(), val);
                     TraceWriter::register_variable_with_full_value(&mut *self.writer, name, value);
                 }
@@ -1490,8 +1523,19 @@ impl TolkTracer {
                 // Emit Step event for the assignment line.
                 self.step(source_path, *line);
 
-                if let Some(val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
-                    let value = self.value_to_record(&val);
+                if let Some(raw_val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
+                    // The local keeps the type it was declared with
+                    // (`x = 5` on an `int?` local is an `int?`).
+                    let declared: Option<String> = self
+                        .declared_types
+                        .last()
+                        .and_then(|frame| frame.get(name))
+                        .cloned();
+                    let val = match declared.as_deref() {
+                        Some(t) => lift_to_declared_type(t, raw_val),
+                        None => raw_val,
+                    };
+                    let value = self.binding_record(declared.as_deref(), &val);
                     env.insert(name.clone(), val);
                     TraceWriter::register_variable_with_full_value(&mut *self.writer, name, value);
                 }
@@ -1861,6 +1905,9 @@ impl TolkTracer {
             // order — chained calls like `b.storeInt(...).endCell()`
             // recurse left-first via the dot split).
             let base = match self.eval_expr_to_value(lhs_str, env, source_path, func_map)? {
+                // A `T?` receiver that holds a value (past a null
+                // check) takes the method as its `T`.
+                Some(Value::Nullable { value: Some(v), .. }) => *v,
                 Some(v) => v,
                 None => return Ok(None),
             };
@@ -2021,10 +2068,19 @@ impl TolkTracer {
                     if is_simple_identifier(lhs_ident) {
                         env.insert(lhs_ident.to_string(), new_slice);
                     }
-                    return Ok(Some(match (method, popped) {
-                        (_, Some(Some(cell))) => Value::Cell(cell),
-                        ("loadMaybeRef", Some(None)) => Value::Null,
-                        _ => Value::Cell(CellData::default()),
+                    let cell = match (method, popped) {
+                        (_, Some(Some(cell))) => Some(cell),
+                        ("loadMaybeRef", Some(None)) => None,
+                        _ => Some(CellData::default()),
+                    };
+                    // `loadMaybeRef()` returns a `cell?` whether or not
+                    // the binding declares one.
+                    return Ok(Some(match method {
+                        "loadMaybeRef" => Value::Nullable {
+                            inner: "cell".to_string(),
+                            value: cell.map(|c| Box::new(Value::Cell(c))),
+                        },
+                        _ => Value::Cell(cell.unwrap_or_default()),
                     }));
                 }
                 _ => {
@@ -2978,15 +3034,18 @@ fn parse_receiver_prefix(rest: &str) -> (Option<String>, &str) {
     (Some(type_name), after)
 }
 
-/// Lift a value to the Tolk type a binding declares: a plain `Int`
+/// Convert a value to the Tolk type a binding declares: a plain `Int`
 /// becomes `Value::Coin` for `coin` and `Value::Address` (workchain 0,
-/// the int as the hash) for `address`, and any value becomes a
+/// the int as the hash) for `address`, a `Value::Coin` becomes a plain
+/// `Int` for `int`, a `T?` that holds a value gives up that value for a
+/// declared non-nullable built-in type (`int`, `coin`, `address`,
+/// `cell`, `slice`, `builder`), and any value becomes a
 /// `Value::Nullable` for a nullable `T?` (`null` as its null case, any
-/// other value lifted to `T` as its non-null case).  Every other
-/// declared type, and every value that is not a plain `Int`, passes
-/// through unchanged.  Applied to typed `var` bindings, to call
-/// actuals against their formal's declared type, and to return values
-/// against the function's declared return type.
+/// other value converted to `T` as its non-null case).  Every other
+/// declared type and value passes through unchanged.  Applied to typed
+/// bindings and to later assignments to them, to call actuals against
+/// their formal's declared type, and to return values against the
+/// function's declared return type.
 fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
     if let Some(inner) = type_name.trim().strip_suffix('?') {
         let inner = inner.trim();
@@ -3008,7 +3067,24 @@ fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
             hash: i,
         },
         ("coin", Value::Int(i)) => Value::Coin(i),
+        ("int", Value::Coin(i)) => Value::Int(i),
+        (
+            "int" | "coin" | "address" | "cell" | "slice" | "builder",
+            Value::Nullable { value: Some(v), .. },
+        ) => lift_to_declared_type(type_name, *v),
         (_, value) => value,
+    }
+}
+
+/// The type an untyped binding takes from its first value, for the
+/// kinds a later assignment must keep: a `T?`, a `coin`, an `address`.
+/// Every other value leaves the binding without a recorded type.
+fn inferred_type_of(value: &Value) -> Option<String> {
+    match value {
+        Value::Nullable { inner, .. } => Some(format!("{inner}?")),
+        Value::Coin(_) => Some("coin".to_string()),
+        Value::Address { .. } => Some("address".to_string()),
+        _ => None,
     }
 }
 
@@ -3969,6 +4045,43 @@ fun main(): int {
             "Slice([addr(-1, 48879)]) refs=[null]"
         );
         assert_eq!(format_cell("Slice", &sub.remainder(5, 5)), "Slice([])");
+    }
+
+    /// A value takes the type a binding declares, in either direction:
+    /// an int becomes a `coin` or an `address`, a `coin` becomes an
+    /// `int`, a held `T?` gives up its value to a plain built-in type,
+    /// and any value becomes the matching case of a `T?`.  A name the
+    /// recorder does not model (an alias) leaves the value as it is.
+    #[test]
+    fn test_lift_to_declared_type_converts_both_ways() {
+        let lift = |ty: &str, v: Value| format!("{:?}", lift_to_declared_type(ty, v));
+        let held = |inner: &str, v: Value| Value::Nullable {
+            inner: inner.to_string(),
+            value: Some(Box::new(v)),
+        };
+        assert_eq!(lift("coin", Value::Int(5)), "Coin(5)");
+        assert_eq!(lift("int", Value::Coin(5)), "Int(5)");
+        assert_eq!(
+            lift("address", Value::Int(7)),
+            "Address { workchain: 0, hash: 7 }"
+        );
+        assert_eq!(lift("int", held("int", Value::Int(3))), "Int(3)");
+        assert_eq!(lift("coin", held("int", Value::Int(3))), "Coin(3)");
+        assert_eq!(
+            lift("int?", Value::Coin(9)),
+            format!("{:?}", held("int", Value::Int(9)))
+        );
+        assert_eq!(
+            lift("int?", Value::Null),
+            "Nullable { inner: \"int\", value: None }"
+        );
+        assert_eq!(lift("Coins", Value::Coin(4)), "Coin(4)");
+        assert_eq!(
+            inferred_type_of(&held("cell", Value::Int(1))),
+            Some("cell?".to_string())
+        );
+        assert_eq!(inferred_type_of(&Value::Coin(1)), Some("coin".to_string()));
+        assert_eq!(inferred_type_of(&Value::Int(1)), None);
     }
 
     /// Every guard spelling parses to a `GatedThrow` that keeps the

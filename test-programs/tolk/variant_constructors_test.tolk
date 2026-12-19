@@ -17,7 +17,8 @@
 // The nullable shorthand `int?` (`int | null`) is the other union
 // Tolk code meets everywhere: `bonus_for` returns either an `int` or
 // `null`.  Both cases surface as `ValueRecord::Variant` of type
-// `int?`, the discriminator naming the case (`int` / `null`).
+// `int?`, the discriminator naming the case (`int` / `null`), and a
+// local keeps its declared `int?` when it is assigned again.
 //
 // `Box<T>` is a generic struct, not a union: it surfaces as a
 // `ValueRecord::Struct`.
@@ -26,7 +27,8 @@
 //   * three `ValueRecord::Variant` bindings (one per constructor),
 //   * each carrying a `Struct` contents with the per-constructor
 //     fields,
-//   * `int?` values as `Variant`s of type `int?`,
+//   * `int?` values as `Variant`s of type `int?`, before and after
+//     a reassignment,
 //   * the `Box<int>` value as a `Struct`.
 
 type Status = Pending | Active | Failed;
@@ -75,6 +77,8 @@ fun bonus_for(level: int): int? {
 fun dispatch_optional(): int {
     var hit: int? = bonus_for(3);
     var miss: int? = bonus_for(1);
+    var later: int? = miss;
+    later = 12;
     var boxed: Box<int> = Box<int> { value: 30 };
     return boxed.value;
 }
