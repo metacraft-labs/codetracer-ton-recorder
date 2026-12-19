@@ -2906,7 +2906,10 @@ fn test_method_receivers_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
+    // `<toplevel>` steps twice (its entry step and main's
+    // `return compute();`), compute its nine statements and each method
+    // its one: 2 + 9 + 1 + 1 = 13 steps.
+    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
     // 3 program calls + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
@@ -2916,8 +2919,8 @@ fn test_method_receivers_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 9 steps + 4 call_entry + 4 call_exit = 17 events.
-    assert_eq!(events.len(), 17, "events.len()");
+    // 13 steps + 4 call_entry + 4 call_exit = 21 events.
+    assert_eq!(events.len(), 21, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     assert_eq!(
@@ -2939,84 +2942,96 @@ fn test_method_receivers_test_via_ct_print_full() {
         ],
     );
 
-    // ----- Per-step (varname, kind) trail -----------------------------
-    // bag is a Struct literal; `self` (the implicit receiver) is bound
-    // as a Struct on entry to each method; n / h / total are scalar
+    // ----- Per-frame step lines ---------------------------------------
+    // compute steps each of its statements once; each method steps its
+    // single `return`.
+    let line = |needle: &str| line_of(&source_path, needle);
+    for (function, lines) in [
+        (
+            "compute",
+            (line("var items: tuple")..=line("return total;")).collect::<Vec<_>>(),
+        ),
+        ("Bag.length", vec![line("return self.items.size();")]),
+        ("Bag.head", vec![line("return self.items.get<int>(0);")]),
+    ] {
+        let entries = call_entries_of(&doc, function);
+        assert_eq!(entries.len(), 1, "{function} calls");
+        assert_eq!(
+            step_lines(&frame_steps(&doc, entries[0])),
+            lines,
+            "{function} steps"
+        );
+    }
+
+    // ----- Per-step binding trail -------------------------------------
+    // `items` is a TVM tuple, recorded as a Sequence of type `tuple`:
+    // empty when created, then one item longer at each `push`
+    // statement's step.  `bag` holds it as its one field, and `self`
+    // is bound to `bag` on entry to each method; n / h / total are
     // Ints in the caller.
-    let var_sequence: Vec<(String, String)> = events
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
+    let tuple = |items: &[i64]| {
+        serde_json::json!({
+            "kind": "Sequence",
+            "elements": items.iter().map(|&i| int(i)).collect::<Vec<_>>(),
+            "is_slice": false,
+            "type": "tuple",
+        })
+    };
+    let bag = serde_json::json!({
+        "kind": "Struct",
+        "field_values": [tuple(&[10, 20, 30])],
+        "type": "Bag",
+    });
+    let trail: Vec<(String, serde_json::Value)> = events_of_kind(&doc, "step")
         .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            e["vars"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| {
-                    (
-                        v["varname"].as_str().expect("varname").to_string(),
-                        v["value"]["kind"].as_str().expect("value.kind").to_string(),
-                    )
-                })
+        .flat_map(|s| s["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            (
+                v["varname"].as_str().expect("varname").to_string(),
+                named_types(&doc, &v["value"]),
+            )
         })
         .collect();
     assert_eq!(
-        var_sequence,
+        trail,
         vec![
-            ("bag".into(), "Struct".into()),
-            // Bag.length body — `self` bound to the bag struct.
-            ("self".into(), "Struct".into()),
-            // back in compute: n = bag.length() = 3.
-            ("n".into(), "Int".into()),
-            // Bag.head body — `self` bound again.
-            ("self".into(), "Struct".into()),
-            // back in compute: h = bag.head() = 10.
-            ("h".into(), "Int".into()),
+            ("items".to_string(), tuple(&[])),
+            ("items".to_string(), tuple(&[10])),
+            ("items".to_string(), tuple(&[10, 20])),
+            ("items".to_string(), tuple(&[10, 20, 30])),
+            ("bag".to_string(), bag.clone()),
+            // Bag.length body: `self` bound to the bag.
+            ("self".to_string(), bag.clone()),
+            // back in compute: n = bag.length() = 3 items.
+            ("n".to_string(), int(3)),
+            // Bag.head body: `self` bound again.
+            ("self".to_string(), bag),
+            // back in compute: h = bag.head() = the first item, 10.
+            ("h".to_string(), int(10)),
             // total = n + h = 13.
-            ("total".into(), "Int".into()),
+            ("total".to_string(), int(13)),
         ],
     );
 
-    // ----- bag struct payload -----------------------------------------
-    let bag_struct = find_var_value(&doc, "bag", "Struct");
-    let bag_fields = bag_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(bag_fields.len(), 3);
-    assert_eq!(bag_fields[0]["i"].as_i64(), Some(10));
-    assert_eq!(bag_fields[1]["i"].as_i64(), Some(20));
-    assert_eq!(bag_fields[2]["i"].as_i64(), Some(30));
-
-    // ----- self struct payload (must match `bag` exactly) -------------
-    let self_struct = find_var_value(&doc, "self", "Struct");
-    let self_fields = self_struct["field_values"]
-        .as_array()
-        .expect("Struct field_values array");
-    assert_eq!(self_fields.len(), 3);
-    assert_eq!(self_fields[0]["i"].as_i64(), Some(10));
-    assert_eq!(self_fields[1]["i"].as_i64(), Some(20));
-    assert_eq!(self_fields[2]["i"].as_i64(), Some(30));
-
     // ----- Return values ----------------------------------------------
-    // Bag.length -> 3 (hard-coded); Bag.head -> 10 (self.a);
-    // compute -> 13 (n + h).
-    let returns: Vec<(String, i64)> = program_call_exits(&doc)
+    // Bag.length -> 3 (self.items.size()); Bag.head -> 10
+    // (self.items.get<int>(0)); compute -> 13 (n + h).
+    let returns: Vec<(String, serde_json::Value)> = program_call_exits(&doc)
         .iter()
         .map(|e| {
-            let rv = &e["return_value"];
-            assert_eq!(rv["kind"].as_str(), Some("Int"));
             (
                 e["function"].as_str().expect("function").to_string(),
-                rv["i"].as_i64().expect("Int.i"),
+                named_types(&doc, &e["return_value"]),
             )
         })
         .collect();
     assert_eq!(
         returns,
         vec![
-            ("Bag.length".into(), 3),
-            ("Bag.head".into(), 10),
-            ("compute".into(), 13),
+            ("Bag.length".to_string(), int(3)),
+            ("Bag.head".to_string(), int(10)),
+            ("compute".to_string(), int(13)),
         ],
     );
 }
@@ -5237,10 +5252,23 @@ fn test_method_receivers_test_self_bound() {
         return;
     };
 
-    // The receiver the fixture builds: `Bag { a: 10, b: 20, c: 30 }`.
+    // The receiver the fixture builds: a `Bag` whose `items` tuple holds
+    // 10, 20 and 30.
     let bag = find_var_value(&doc, "bag", "Struct");
-    assert_eq!(type_name_of(&doc, &bag), "Bag");
-    assert_eq!(struct_ints(&bag), vec![10, 20, 30]);
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
+    assert_eq!(
+        named_types(&doc, &bag),
+        serde_json::json!({
+            "kind": "Struct",
+            "field_values": [{
+                "kind": "Sequence",
+                "elements": [int(10), int(20), int(30)],
+                "is_slice": false,
+                "type": "tuple",
+            }],
+            "type": "Bag",
+        }),
+    );
 
     // The methods are entered under their qualified names, in source order.
     let program_calls: Vec<String> = observed_call_sequence(&doc)
@@ -6821,6 +6849,41 @@ fn test_trace_program_records_in_the_default_context() {
     };
     assert_eq!(via_trace_program, via_record, "trace_program");
     assert_eq!(via_with_context, via_record, "trace_program_with_context");
+}
+
+/// Reading a TVM `tuple` past its end is TVM's range-check error (exit
+/// code 5).  The recorder refuses it with an error naming the call, the
+/// index and the tuple's length, rather than recording a value the
+/// program never had.
+#[test]
+fn test_tuple_get_past_the_end_is_a_range_check_error() {
+    use codetracer_ton_recorder::tracer::TolkTracer;
+
+    const SOURCE: &str = "fun compute(): int {
+    var items: tuple = createEmptyTuple();
+    items.push(7);
+    var first: int = items.get<int>(0);
+    var missing: int = items.get<int>(1);
+    return first + missing;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp_dir.path().join("tuple_range.tolk");
+    let out_dir = tmp_dir.path().join("traces");
+    let err = TolkTracer::trace_program(&source_path, SOURCE, &out_dir)
+        .expect_err("get<int>(1) on a one-item tuple must fail")
+        .to_string();
+    assert!(
+        err.contains(
+            "items.get<int>(1): index 1 is past the end of a tuple of length 1 \
+             (TVM range check error, exit code 5)"
+        ),
+        "{err}"
+    );
 }
 
 // ===========================================================================

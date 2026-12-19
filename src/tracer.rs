@@ -256,11 +256,16 @@ struct MatchArm {
 /// `register_variable_with_full_value` boundary; conversion back to
 /// `i64` (for `tvm_eval_expr_checked`) happens via `Value::as_i64`
 /// (used to project the env down to the int sub-env).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Value {
     Int(i64),
     /// Tolk tuple literal — emitted as `ValueRecord::Tuple`.
     Tuple(Vec<Value>),
+    /// A TVM `tuple`: a list of values that grows with `push`, read
+    /// with `size()` / `get<T>(i)`.  Emitted as `ValueRecord::Sequence`
+    /// of type `tuple`, the trace format's ordered collection, since
+    /// unlike a tensor its length is not part of its type.
+    TvmTuple(Vec<Value>),
     /// Tolk struct literal — emitted as `ValueRecord::Struct`.  The
     /// type name is needed so we can `ensure_type_id` the right
     /// `TypeKind::Struct`; field names are kept for `p.field` access.
@@ -851,6 +856,24 @@ impl TolkTracer {
                     elements.iter().map(|v| self.value_to_record(v)).collect();
                 let type_id = self.type_ids.get("Tuple").copied().unwrap_or(TypeId(0));
                 ValueRecord::Tuple { elements, type_id }
+            }
+            Value::TvmTuple(elements) => {
+                let elements: Vec<ValueRecord> =
+                    elements.iter().map(|v| self.value_to_record(v)).collect();
+                let type_id = match self.type_ids.get("tuple") {
+                    Some(id) => *id,
+                    None => {
+                        let id =
+                            TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Seq, "tuple");
+                        self.type_ids.insert("tuple".to_string(), id);
+                        id
+                    }
+                };
+                ValueRecord::Sequence {
+                    elements,
+                    is_slice: false,
+                    type_id,
+                }
             }
             Value::Struct { type_name, fields } => {
                 let field_values: Vec<ValueRecord> = fields
@@ -1713,7 +1736,31 @@ impl TolkTracer {
                 // method-chain mutations on a builder, etc.).  The
                 // returned value is intentionally discarded.
                 self.step(source_path, *line);
+                // A method call on a local (`items.push(10);`) can
+                // update that local in place; its new value is recorded
+                // at this statement's step, so the trace never holds a
+                // stale one.
+                let receiver = parse_method_call(expr)
+                    .map(|(lhs, _, _)| lhs.trim().to_string())
+                    .filter(|lhs| is_simple_identifier(lhs));
+                let before = receiver.as_ref().and_then(|name| env.get(name)).cloned();
                 let _ = self.eval_expr_to_value(expr, env, source_path, func_map)?;
+                if let Some(name) = receiver {
+                    if let Some(after) = env.get(&name).filter(|v| before.as_ref() != Some(*v)) {
+                        let after = after.clone();
+                        let declared: Option<String> = self
+                            .declared_types
+                            .last()
+                            .and_then(|frame| frame.get(&name))
+                            .cloned();
+                        let value = self.binding_record(declared.as_deref(), &after);
+                        TraceWriter::register_variable_with_full_value(
+                            &mut *self.writer,
+                            &name,
+                            value,
+                        );
+                    }
+                }
                 Ok(BlockExit::Fallthrough)
             }
             Statement::GatedThrow {
@@ -1905,6 +1952,9 @@ impl TolkTracer {
 
             if name == "beginCell" && args.is_empty() {
                 return Ok(Some(Value::Builder(CellData::default())));
+            }
+            if name == "createEmptyTuple" && args.is_empty() {
+                return Ok(Some(Value::TvmTuple(Vec::new())));
             }
             let primitive = |builtin: &str, alias: &str| {
                 name == builtin || (name == alias && !func_map.contains_key(alias))
@@ -2148,6 +2198,48 @@ impl TolkTracer {
                         },
                         _ => Value::Cell(cell.unwrap_or_default()),
                     }));
+                }
+                // A TVM `tuple`: `push(v)` appends in place (the
+                // receiver, when a local, is updated in the env),
+                // `size()` counts the items and `get<T>(i)` reads one.
+                // TVM refuses an index past the end with a range-check
+                // error (exit code 5), and so does the recorder.
+                "push" | "size" | "get" if matches!(base, Value::TvmTuple(_)) => {
+                    let Value::TvmTuple(mut items) = base else {
+                        unreachable!("guarded by the match arm");
+                    };
+                    let index = match (method, arg_value_records.first().cloned().flatten()) {
+                        ("get", Some(v)) => v.as_i64(),
+                        _ => None,
+                    };
+                    return match method {
+                        "push" => {
+                            let Some(v) = arg_value_records.into_iter().next().flatten() else {
+                                return Ok(None);
+                            };
+                            items.push(v);
+                            let lhs_ident = lhs_str.trim();
+                            if is_simple_identifier(lhs_ident) {
+                                env.insert(lhs_ident.to_string(), Value::TvmTuple(items));
+                            }
+                            Ok(Some(Value::Null))
+                        }
+                        "size" => Ok(Some(Value::Int(items.len() as i64))),
+                        _ => {
+                            let item = index
+                                .and_then(|i| usize::try_from(i).ok())
+                                .and_then(|i| items.get(i).cloned());
+                            match item {
+                                Some(v) => Ok(Some(v)),
+                                None => Err(eyre!(
+                                    "{expr}: index {} is past the end of a tuple of length {} \
+                                     (TVM range check error, exit code 5)",
+                                    index.map_or_else(|| arg_strs.join(", "), |i| i.to_string()),
+                                    items.len()
+                                )),
+                            }
+                        }
+                    };
                 }
                 _ => {
                     // Fall through to user-defined method dispatch.  A
@@ -3715,7 +3807,9 @@ fn parse_method_call(expr: &str) -> Option<(&str, &str, Vec<String>)> {
     // identifier; we then walk left to the dot.
     let pre_call = expr[..open].trim_end();
     let dot_pos = pre_call.rfind('.')?;
-    let method = pre_call[dot_pos + 1..].trim();
+    // A generic method's type arguments (`get<int>`) name the type of
+    // its result, which the value it reads already carries.
+    let method = strip_generic_args(&pre_call[dot_pos + 1..]);
     if method.is_empty()
         || !method.chars().all(|c| c.is_alphanumeric() || c == '_')
         || !method

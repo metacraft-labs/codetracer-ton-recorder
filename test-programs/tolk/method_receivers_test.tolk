@@ -13,23 +13,30 @@
 // `Bag.length` / `Bag.head`; method calls `bag.length()` resolve via
 // the receiver's type to the qualified name and produce normal
 // Call/Return events with `self` bound to the caller's struct.
+//
+// `Bag` keeps its items in a TVM `tuple`: `compute()` builds one with
+// `createEmptyTuple()` and three `push` calls, `length()` returns
+// `self.items.size()` and `head()` returns `self.items.get<int>(0)`,
+// so each method reads the receiver it is handed.
 
 struct Bag {
-    a: int;
-    b: int;
-    c: int;
+    items: tuple;
 }
 
 fun (self Bag) length(): int {
-    return 3;
+    return self.items.size();
 }
 
 fun (self Bag) head(): int {
-    return self.a;
+    return self.items.get<int>(0);
 }
 
 fun compute(): int {
-    var bag: Bag = Bag { a: 10, b: 20, c: 30 };
+    var items: tuple = createEmptyTuple();
+    items.push(10);
+    items.push(20);
+    items.push(30);
+    var bag: Bag = Bag { items: items };
     var n: int = bag.length();
     var h: int = bag.head();
     var total: int = n + h;
