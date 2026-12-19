@@ -1732,6 +1732,246 @@ fn test_persistent_storage_test_via_ct_print_full() {
     );
 }
 
+// --- persistent_storage_builtins_test.tolk ---------------------------------
+
+/// Records `persistent_storage_builtins_test.tolk`, a contract that calls
+/// `load_data()` / `save_data(<cell>)` directly and defines no function
+/// of either name, and pins the built-in reading of those calls.  Each
+/// is the data-cell primitive under another spelling, so it opens no
+/// frame; it raises a `Read` / `Write` io_event tagged `TonGetData` /
+/// `TonSetData` at the step of the statement that made it, and the
+/// event text names the spelling and carries the cell.  The cell
+/// round-trips: `load_state()` reads the seed `compute()` wrote, and
+/// `save_state()` writes the bumped counter.
+#[test]
+fn test_persistent_storage_builtins_test_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_persistent_storage_builtins_test_via_ct_print_full",
+        "persistent_storage_builtins_test.tolk",
+    ) else {
+        return;
+    };
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+
+    // The 1-based line of the one source line containing `needle`,
+    // read from the fixture rather than from the recording.
+    let source = std::fs::read_to_string(&source_path).expect("read the fixture");
+    let line_of = |needle: &str| -> i64 {
+        let hits: Vec<usize> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(idx, _)| idx + 1)
+            .collect();
+        assert_eq!(hits.len(), 1, "one line contains {needle:?}: {hits:?}");
+        hits[0] as i64
+    };
+
+    // No `load_data` / `save_data` frame: the calls are primitives.
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "<toplevel>",
+            "main",
+            "compute",
+            "bump_counter",
+            "load_state",
+            "save_state"
+        ],
+    );
+
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(28), "steps; counts={counts}");
+    // 4 program calls + the `<toplevel>` root frame.
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    // The seed save_data in compute(), the load_data in load_state()
+    // and the save_data in save_state().
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(3),
+        "io_events; counts={counts}"
+    );
+    // 28 steps + 5 call_entry + 5 call_exit + 3 io = 41 events.
+    let events = doc["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 41, "events.len()");
+    assert_step_indices_monotonic(&doc);
+
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>",
+            "compute",
+            "bump_counter",
+            "load_state",
+            "save_state"
+        ],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        vec![
+            "load_state",
+            "save_state",
+            "bump_counter",
+            "compute",
+            "<toplevel>"
+        ],
+    );
+
+    // Every statement of each frame steps once, at its own line.
+    let lines_between =
+        |first: &str, last: &str| -> Vec<i64> { (line_of(first)..=line_of(last)).collect() };
+    for (function, first, last) in [
+        ("compute", "var seed_b: builder", "return bumped;"),
+        (
+            "bump_counter",
+            "var st: Storage = load_state();",
+            "return next;",
+        ),
+        ("load_state", "var raw: cell = load_data();", "return st;"),
+        (
+            "save_state",
+            "var b: builder = beginCell();",
+            "return saved_marker;",
+        ),
+    ] {
+        let entries = call_entries_of(&doc, function);
+        assert_eq!(entries.len(), 1, "{function} calls");
+        assert_eq!(
+            step_lines(&frame_steps(&doc, entries[0])),
+            lines_between(first, last),
+            "{function} steps"
+        );
+    }
+
+    // Each io event: its kind, tag and text, and the statement (line and
+    // frame) whose step it belongs to.
+    let steps = events_of_kind(&doc, "step");
+    let io: Vec<(&str, &str, &str, i64, &str)> = events_of_kind(&doc, "io")
+        .into_iter()
+        .map(|e| {
+            let step_id = e["step_id"].as_i64().expect("step_id");
+            let step = steps
+                .iter()
+                .find(|s| s["step_index"].as_i64() == Some(step_id))
+                .unwrap_or_else(|| panic!("no step {step_id} for {e}"));
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+                step["line"].as_i64().expect("line"),
+                step["function"].as_str().expect("function"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            (
+                "Write",
+                "TonSetData",
+                "save_data: Cell([7, 42])",
+                line_of("save_data(seed_c);"),
+                "compute"
+            ),
+            (
+                "Read",
+                "TonGetData",
+                "load_data: Cell([7, 42])",
+                line_of("var raw: cell = load_data();"),
+                "load_state"
+            ),
+            (
+                "Write",
+                "TonSetData",
+                "save_data: Cell([8, 42])",
+                line_of("save_data(c);"),
+                "save_state"
+            ),
+        ],
+    );
+
+    // Every binding with its type and payload, in step order.  `st` and
+    // `bumped` are bound when the call returns, so each is recorded at
+    // the caller's next step.
+    let render = |v: &serde_json::Value| -> String {
+        let ty = type_name_of(&doc, v);
+        match v["kind"].as_str().expect("value.kind") {
+            "Raw" => format!("{ty} {}", v["r"].as_str().expect("Raw.r")),
+            "Int" => format!("{ty} {}", v["i"].as_i64().expect("Int.i")),
+            "Struct" => format!("{ty} {:?}", struct_ints(v)),
+            other => panic!("unexpected value kind {other}: {v}"),
+        }
+    };
+    let bindings: Vec<(String, String)> = steps
+        .iter()
+        .flat_map(|s| s["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            (
+                v["varname"].as_str().expect("varname").to_string(),
+                render(&v["value"]),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, String)> = [
+        // compute(): the seed cell, counter 7 and owner 42.
+        ("seed_b", "TolkBuilder Builder([])"),
+        ("seed_b1", "TolkBuilder Builder([7])"),
+        ("seed_b2", "TolkBuilder Builder([7, 42])"),
+        ("seed_c", "TolkCell Cell([7, 42])"),
+        // load_state(): load_data() hands back the seed.
+        ("raw", "TolkCell Cell([7, 42])"),
+        ("s", "TolkSlice Slice([7, 42]) @0/r0"),
+        ("counter", "int 7"),
+        ("owner", "int 42"),
+        ("st", "Storage [7, 42]"),
+        // bump_counter(): the loaded Storage and the bumped one.
+        ("st", "Storage [7, 42]"),
+        ("current", "int 7"),
+        ("next", "int 8"),
+        ("updated", "Storage [8, 42]"),
+        // save_state(updated): the formal, then the cell it saves.
+        ("st", "Storage [8, 42]"),
+        ("b", "TolkBuilder Builder([])"),
+        ("b1", "TolkBuilder Builder([8])"),
+        ("b2", "TolkBuilder Builder([8, 42])"),
+        ("c", "TolkCell Cell([8, 42])"),
+        ("saved_marker", "int 1"),
+        // Back in bump_counter, then in compute.
+        ("ack", "int 1"),
+        ("bumped", "int 8"),
+    ]
+    .iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    assert_eq!(bindings, expected);
+
+    let returns: Vec<(String, String)> = program_call_exits(&doc)
+        .iter()
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                render(&e["return_value"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        returns,
+        vec![
+            ("load_state".to_string(), "Storage [7, 42]".to_string()),
+            ("save_state".to_string(), "int 1".to_string()),
+            ("bump_counter".to_string(), "int 8".to_string()),
+            ("compute".to_string(), "int 8".to_string()),
+        ],
+    );
+}
+
 // --- contract_entrypoints_test.tolk ----------------------------------------
 
 /// Records `contract_entrypoints_test.tolk` and pins the recorder's

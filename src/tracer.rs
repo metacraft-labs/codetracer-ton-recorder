@@ -1850,9 +1850,10 @@ impl TolkTracer {
         // `persistent_storage_test.tolk`); those run as ordinary
         // functions.  Only when the program defines no function of
         // that name is `load_data()` / `save_data(<cell>)` read as
-        // another spelling of `get_data()` / `set_data(<cell>)`.  Both
-        // surface as the same Read / Write io_events tagged
-        // `"TonGetData"` / `"TonSetData"`.
+        // another spelling of `get_data()` / `set_data(<cell>)` (see
+        // `persistent_storage_builtins_test.tolk`).  Both surface as
+        // the same Read / Write io_events tagged `"TonGetData"` /
+        // `"TonSetData"`, whose text names the spelling used.
         if let Some((name, args)) = parse_call_with_args(expr) {
             // TVM context primitives backed by continuation register
             // c7: each runs its TVM instruction (`NOW`, `BALANCE`,
