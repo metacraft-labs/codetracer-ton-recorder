@@ -4,6 +4,24 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 //! Integration tests for the Tolk/TON tracer.
+//!
+//! Test doubles: none.  These tests run the real recorder, the real TVM
+//! (tycho-vm) and the real `ct-print`, and read back the `.ct` container
+//! the recorder writes.  Two inputs stand in for a live chain.  Both
+//! belong to the recorder itself, not to the tests, and each test
+//! expects exactly their documented values:
+//!   * the contract context, `ContractContext::default()` or the one a
+//!     test passes to `record_with_context`: the transaction time,
+//!     balance, address and incoming message that TVM's c7 register
+//!     holds.  A recording has no chain to read them from, so the
+//!     recorder installs this fixed context, deterministic so that
+//!     traces can be pinned;
+//!   * the arguments of a message hook: with no inbound message to
+//!     run, the recorder hands `onInternalMessage` / `onExternalMessage`
+//!     the stack TVM would build from that context.  That is the
+//!     balance, the message value, a message cell holding the sender,
+//!     and a body slice holding the op_code that a
+//!     `// @recorder:messages` directive names.
 
 mod common;
 
@@ -6735,6 +6753,38 @@ fn test_record_with_context_rejects_out_of_range_values() {
             std::fs::read_dir(&out_dir).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
         );
     }
+}
+
+/// `TolkTracer::trace_program(source_path, source_code, out_dir)` keeps
+/// its three-argument signature for library callers and records in the
+/// default contract context: its trace of a program that reads that
+/// context is the one `recorder::record` writes, and
+/// `trace_program_with_context` given the default context writes the
+/// same trace again.
+#[test]
+fn test_trace_program_records_in_the_default_context() {
+    use codetracer_ton_recorder::tracer::TolkTracer;
+    use codetracer_ton_recorder::tvm::ContractContext;
+
+    const NAME: &str = "test_trace_program_records_in_the_default_context";
+    const PROGRAM: &str = "tvm_primitives_test.tolk";
+    let Some((via_record, _)) = record_and_dump_full(NAME, PROGRAM) else {
+        return;
+    };
+    let Some((via_trace_program, _)) = record_with_and_dump_full(NAME, PROGRAM, |src, out| {
+        let code = std::fs::read_to_string(src)?;
+        TolkTracer::trace_program(src, &code, out)
+    }) else {
+        return;
+    };
+    let Some((via_with_context, _)) = record_with_and_dump_full(NAME, PROGRAM, |src, out| {
+        let code = std::fs::read_to_string(src)?;
+        TolkTracer::trace_program_with_context(src, &code, out, ContractContext::default())
+    }) else {
+        return;
+    };
+    assert_eq!(via_trace_program, via_record, "trace_program");
+    assert_eq!(via_with_context, via_record, "trace_program_with_context");
 }
 
 // ===========================================================================

@@ -38,5 +38,5 @@ pub fn record_with_context(
     let source_code = std::fs::read_to_string(source_path)
         .with_context(|| format!("failed to read source file: {}", source_path.display()))?;
 
-    TolkTracer::trace_program(source_path, &source_code, out_dir, context)
+    TolkTracer::trace_program_with_context(source_path, &source_code, out_dir, context)
 }

@@ -477,10 +477,23 @@ impl TolkTracer {
     /// 4. Writes a CTFS multi-stream `.ct` bundle plus `trace_metadata.json`
     ///    and `trace_paths.json` to `out_dir`.
     ///
-    /// `context` is the contract context installed in TVM's c7 register.
-    /// One that fails [`crate::tvm::ContractContext::validate`] is
+    /// The program runs in the recorder's default contract context
+    /// ([`crate::tvm::ContractContext::default`]); see
+    /// [`TolkTracer::trace_program_with_context`] to choose another.
+    pub fn trace_program(source_path: &Path, source_code: &str, out_dir: &Path) -> Result<()> {
+        Self::trace_program_with_context(
+            source_path,
+            source_code,
+            out_dir,
+            crate::tvm::ContractContext::default(),
+        )
+    }
+
+    /// [`TolkTracer::trace_program`], with `context` installed in TVM's
+    /// c7 register as the contract context the program reads.  A
+    /// context that fails [`crate::tvm::ContractContext::validate`] is
     /// refused before anything is written.
-    pub fn trace_program(
+    pub fn trace_program_with_context(
         source_path: &Path,
         source_code: &str,
         out_dir: &Path,
