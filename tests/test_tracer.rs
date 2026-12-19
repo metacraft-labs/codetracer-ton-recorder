@@ -4086,7 +4086,10 @@ fn test_address_coins_test_via_ct_print_full() {
     // their existing Raw envelopes.  Both `coin` formals share the
     // same `type_id` (the lazily-registered "coin" slot) — distinct
     // from the generic `int` slot used by ordinary integer locals.
-    // The hook's synthesised actuals reach handle_message unchanged.
+    // The hook's actuals -- what TVM hands it from the default contract
+    // context: the balance (2 TON), the message's value (1 TON), the
+    // message cell holding the sender `0:0xCAFE`, and an empty body --
+    // reach handle_message unchanged.
     let hook_entry = events
         .iter()
         .find(|e| e["kind"] == "call_entry" && e["function"] == "onInternalMessage")
@@ -4116,13 +4119,13 @@ fn test_address_coins_test_via_ct_print_full() {
     assert_eq!(
         arg_summary,
         vec![
-            ("myBalance".into(), "Int".into(), Some(1_000_000_000), None),
+            ("myBalance".into(), "Int".into(), Some(2_000_000_000), None),
             ("msgValue".into(), "Int".into(), Some(1_000_000_000), None),
             (
                 "msgFull".into(),
                 "Raw".into(),
                 None,
-                Some("Cell([51966])".into()),
+                Some("Cell([addr(0, 51966)])".into()),
             ),
             (
                 "msgBody".into(),
@@ -4207,19 +4210,19 @@ fn test_address_coins_test_via_ct_print_full() {
         .as_array()
         .expect("Struct field_values");
     assert_eq!(sender_fields.len(), 2, "address has 2 fields (wc, hash)");
-    // workchain == 0 (the entry-arg synthesiser seeds workchain=0).
+    // workchain == 0 (the default context's sender is `0:0xCAFE`).
     assert_eq!(sender_fields[0]["kind"].as_str(), Some("Int"));
     assert_eq!(sender_fields[0]["i"].as_i64(), Some(0));
-    // hash == 51966 (== 0xCAFE, the synthesised cell payload's first
-    // int that `loadAddress` consumes).
+    // hash == 51966 (== 0xCAFE, the address the message cell holds,
+    // which `loadAddress` consumes).
     assert_eq!(sender_fields[1]["kind"].as_str(), Some("Int"));
     assert_eq!(sender_fields[1]["i"].as_i64(), Some(51966));
 
     // ----- Pin the sender_slice Raw payload ------------------------------
-    // After beginParse the slice carries the cell's int payload at
-    // cursor position 0.  loadAddress() advances the cursor — but
-    // the binding step records the slice BEFORE the load, so it
-    // must read `Slice([51966]) @0/r0`.
+    // After beginParse the slice carries the cell's address at cursor
+    // position 0.  loadAddress() advances the cursor — but the binding
+    // step records the slice BEFORE the load, so it must read
+    // `Slice([addr(0, 51966)]) @0/r0`.
     let sender_slice_raw: Vec<String> = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -4227,7 +4230,10 @@ fn test_address_coins_test_via_ct_print_full() {
         .filter(|v| v["varname"] == "sender_slice")
         .filter_map(|v| v["value"]["r"].as_str().map(|s| s.to_string()))
         .collect();
-    assert_eq!(sender_slice_raw, vec!["Slice([51966]) @0/r0".to_string()]);
+    assert_eq!(
+        sender_slice_raw,
+        vec!["Slice([addr(0, 51966)]) @0/r0".to_string()]
+    );
 
     // ----- combined / processed values -----------------------------------
     let combined_vals: Vec<i64> = events
@@ -4239,8 +4245,8 @@ fn test_address_coins_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         combined_vals,
-        vec![2_000_000_000, 2_000_000_000],
-        "combined = myBalance(1e9) + msgValue(1e9) = 2e9; processed mirrors return"
+        vec![3_000_000_000, 3_000_000_000],
+        "combined = myBalance(2e9) + msgValue(1e9) = 3e9; processed mirrors return"
     );
 
     // ----- Return value pin ----------------------------------------------
@@ -4261,12 +4267,12 @@ fn test_address_coins_test_via_ct_print_full() {
             // fee_of returns its formal as the int it declares ...
             ("fee_of".into(), "Int".into(), Some(250)),
             // ... handle_message returns combined ...
-            ("handle_message".into(), "Int".into(), Some(2_000_000_000)),
+            ("handle_message".into(), "Int".into(), Some(3_000_000_000)),
             // ... and onInternalMessage returns what it processed.
             (
                 "onInternalMessage".into(),
                 "Int".into(),
-                Some(2_000_000_000)
+                Some(3_000_000_000)
             ),
         ],
     );
@@ -4278,7 +4284,8 @@ fn test_address_coins_test_via_ct_print_full() {
 /// primitives backed by continuation register c7: `now()` (block
 /// timestamp), `myBalance()` (contract balance), `msgSender()`
 /// (incoming message origin), `myAddress()` (this contract's
-/// address).  Spec-compliant recording surfaces:
+/// address), each read by the message handler into a local that
+/// declares no type.  Spec-compliant recording surfaces:
 ///   * `now()` -> `Int` (the recorder's deterministic c7 model
 ///     returns 1_700_000_000),
 ///   * `myBalance()` -> tagged `Int` (`coin` type_id; value
@@ -4290,7 +4297,9 @@ fn test_address_coins_test_via_ct_print_full() {
 /// Each value is what TVM reads from the recorder's default contract
 /// context in c7 (deterministic but non-zero); a primitive that
 /// returned a zero-default placeholder would be a real recorder
-/// regression.
+/// regression.  The handler's arguments come from the same context:
+/// the balance, the message's value (1 TON), and a message cell
+/// holding the sender.
 #[test]
 fn test_tvm_primitives_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -4309,20 +4318,18 @@ fn test_tvm_primitives_test_via_ct_print_full() {
         .filter_map(|v| v.as_str())
         .collect();
     // `<toplevel>` is the call tree's root, registered by the writer's
-    // `start` — see the "`<toplevel>` root frame" note above.
-    assert_eq!(functions, vec!["<toplevel>", "main", "read_context"]);
+    // `start` — see the "`<toplevel>` root frame" note above — and the
+    // message hook is its one child.
+    assert_eq!(functions, vec!["<toplevel>", "onInternalMessage"]);
 
     let counts = &doc["counts"];
     // Step inventory:
-    //   1 outer pre-line
-    //   1 main dispatch step
-    //   read_context: 5 var bindings (ts, bal, sender, here, summary)
-    //                 + 1 return-line step  -- but the return line is
-    //                 *inside* the function body and emits its own
-    //                 step.
-    //   = 1 + 1 + 5 + 1 = 8.
+    //   1 `<toplevel>` start step
+    //   onInternalMessage: 6 bindings (ts, bal, sender, here, from,
+    //                      summary) + 1 return-line step
+    //   = 1 + 6 + 1 = 8.
     assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
-    // 1 program call + the `<toplevel>` root frame.
+    // The hook's frame + the `<toplevel>` root frame.
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -4337,7 +4344,11 @@ fn test_tvm_primitives_test_via_ct_print_full() {
 
     assert_eq!(
         observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "read_context".to_string()],
+        vec!["<toplevel>".to_string(), "onInternalMessage".to_string()],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        vec!["onInternalMessage".to_string(), "<toplevel>".to_string()],
     );
 
     // ----- Per-step (varname, kind) trail --------------------------------
@@ -4361,15 +4372,21 @@ fn test_tvm_primitives_test_via_ct_print_full() {
     assert_eq!(
         var_kinds,
         vec![
+            // The hook's first step lists its 4 formals.
+            ("balance".into(), "Int".into()),
+            ("msgValue".into(), "Int".into()),
+            ("msgFull".into(), "Raw".into()),
+            ("msgBody".into(), "Raw".into()),
             ("ts".into(), "Int".into()),
             ("bal".into(), "Int".into()),
             ("sender".into(), "Struct".into()),
             ("here".into(), "Struct".into()),
+            ("from".into(), "Struct".into()),
             ("summary".into(), "Int".into()),
         ],
     );
 
-    // ----- Pin each primitive's deterministic c7 value -------------------
+    // ----- Pin each int's deterministic c7 value -------------------------
     let int_vals: Vec<(String, i64)> = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -4385,10 +4402,33 @@ fn test_tvm_primitives_test_via_ct_print_full() {
     assert_eq!(
         int_vals,
         vec![
+            ("balance".into(), 2_000_000_000),
+            ("msgValue".into(), 1_000_000_000),
             ("ts".into(), 1_700_000_000),
             ("bal".into(), 2_000_000_000),
             // summary = ts + bal = 1.7e9 + 2.0e9 = 3.7e9.
             ("summary".into(), 3_700_000_000),
+        ],
+    );
+
+    // ----- The message cell and body -------------------------------------
+    let raws: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .filter(|v| v["value"]["kind"].as_str() == Some("Raw"))
+        .map(|v| {
+            (
+                v["varname"].as_str().expect("varname").to_string(),
+                v["value"]["r"].as_str().expect("Raw.r").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        raws,
+        vec![
+            ("msgFull".into(), "Cell([addr(0, 51966)])".into()),
+            ("msgBody".into(), "Slice([]) @0/r0".into()),
         ],
     );
 
@@ -4415,37 +4455,24 @@ fn test_tvm_primitives_test_via_ct_print_full() {
     );
 
     // ----- Pin each address Struct's payload -----------------------------
-    // `sender` (msgSender): workchain=0, hash=0xCAFE = 51966.
-    let sender = find_var_value(&doc, "sender", "Struct");
-    let sf = sender["field_values"].as_array().expect("sender fields");
-    assert_eq!(sf.len(), 2, "address has 2 fields (wc, hash)");
-    assert_eq!(sf[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(sf[0]["i"].as_i64(), Some(0));
-    assert_eq!(sf[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(sf[1]["i"].as_i64(), Some(51966));
+    // `sender` (msgSender) and `from` (the address in msgFull):
+    // workchain=0, hash=0xCAFE = 51966.
+    for name in ["sender", "from"] {
+        let address = find_var_value(&doc, name, "Struct");
+        assert_eq!(type_name_of(&doc, &address), "TolkAddress", "{name}");
+        assert_eq!(struct_ints(&address), vec![0, 51966], "{name}");
+    }
 
     // `here` (myAddress): workchain=0, hash=0xBEEF = 48879.
     let here = find_var_value(&doc, "here", "Struct");
-    let hf = here["field_values"].as_array().expect("here fields");
-    assert_eq!(hf.len(), 2);
-    assert_eq!(hf[0]["kind"].as_str(), Some("Int"));
-    assert_eq!(hf[0]["i"].as_i64(), Some(0));
-    assert_eq!(hf[1]["kind"].as_str(), Some("Int"));
-    assert_eq!(hf[1]["i"].as_i64(), Some(48879));
-
-    // sender and here MUST decode to distinct hashes (they come from
-    // different primitives).
-    assert_ne!(
-        sf[1]["i"].as_i64(),
-        hf[1]["i"].as_i64(),
-        "msgSender and myAddress must yield distinct addresses",
-    );
+    assert_eq!(type_name_of(&doc, &here), "TolkAddress");
+    assert_eq!(struct_ints(&here), vec![0, 48879]);
 
     // ----- Return value pin ----------------------------------------------
     let exit = events
         .iter()
-        .find(|e| e["kind"] == "call_exit" && e["function"] == "read_context")
-        .expect("read_context call_exit");
+        .find(|e| e["kind"] == "call_exit" && e["function"] == "onInternalMessage")
+        .expect("onInternalMessage call_exit");
     assert_eq!(exit["return_value"]["kind"].as_str(), Some("Int"));
     assert_eq!(exit["return_value"]["i"].as_i64(), Some(3_700_000_000));
 }
@@ -5024,19 +5051,20 @@ fn test_address_coins_test_typed_value_kinds() {
     };
 
     // `handle_message(myBalance: coin, msgValue: coin, ...)` receives the
-    // two coin amounts the recorder synthesises for the entry point (1 TON
-    // each, in nanoton).
+    // two coin amounts TVM hands the entry point from the default contract
+    // context: the contract's balance (2 TON) and the message's value
+    // (1 TON), in nanoton.
     let entries = call_entries_of(&doc, "handle_message");
     assert_eq!(entries.len(), 1);
     let args = entries[0]["args"].as_array().expect("args");
-    for name in ["myBalance", "msgValue"] {
+    for (name, nanotons) in [("myBalance", 2_000_000_000), ("msgValue", 1_000_000_000)] {
         let arg = args
             .iter()
             .find(|a| a["varname"] == name)
             .unwrap_or_else(|| panic!("no `{name}` argument in {args:?}"));
         let value = &arg["value"];
         assert_eq!(value["kind"], "Int", "`{name}` = {value}");
-        assert_eq!(value["i"].as_i64(), Some(1_000_000_000), "`{name}`");
+        assert_eq!(value["i"].as_i64(), Some(nanotons), "`{name}`");
         assert_eq!(
             type_name_of(&doc, value),
             "coin",
@@ -5045,14 +5073,14 @@ fn test_address_coins_test_typed_value_kinds() {
     }
 
     // `var sender: address = sender_slice.loadAddress();` (workchain 0,
-    // hash 0xCAFE from the message cell).
+    // hash 0xCAFE: the context's sender, stored in the message cell).
     let sender = find_var_value(&doc, "sender", "Struct");
     assert_eq!(type_name_of(&doc, &sender), "TolkAddress");
     assert_eq!(struct_ints(&sender), vec![0, 0xCAFE], "[workchain, hash]");
 
     // The sum of the two coins, bound to an `int`, is a plain int.
     let combined = find_var_value(&doc, "combined", "Int");
-    assert_eq!(combined["i"].as_i64(), Some(2_000_000_000));
+    assert_eq!(combined["i"].as_i64(), Some(3_000_000_000));
     assert_eq!(type_name_of(&doc, &combined), "int");
 
     // Every value bound to `name`, in step order, with type names.
@@ -6093,10 +6121,15 @@ fn test_persistent_storage_test_struct_payload() {
 
 /// `now()`, `myBalance()`, `msgSender()` and `myAddress()` surface with
 /// their domain types (`int`, `coin`, `address`) and the values TVM
-/// reads from the contract context in its c7 register.  Recording the
-/// same program under a second context, every one of whose values
-/// differs, changes every value in the trace to that context's: none
-/// is a placeholder of the recorder's own.
+/// reads from the contract context in its c7 register; the fixture's
+/// locals declare no type, so each type is the primitive's own.  The
+/// arguments TVM hands `onInternalMessage` come from the same context:
+/// its `balance` is the contract's balance `myBalance()` reads, its
+/// `msgValue` is the message's value, and the address stored in
+/// `msgFull` is the sender `msgSender()` reads.  Recording the same
+/// program under a second context, every one of whose values differs,
+/// changes every value in the trace to that context's: none is a
+/// placeholder of the recorder's own.
 #[test]
 fn test_tvm_primitives_test_context_values() {
     use codetracer_ton_recorder::recorder::record_with_context;
@@ -6105,27 +6138,37 @@ fn test_tvm_primitives_test_context_values() {
     const NAME: &str = "test_tvm_primitives_test_context_values";
     const PROGRAM: &str = "tvm_primitives_test.tolk";
 
-    // The values the fixture's four locals are bound to, with type
-    // names, and what `read_context` returns (`now() + myBalance()`).
-    let observed = |doc: &serde_json::Value| -> (Vec<(String, serde_json::Value)>, i64) {
-        let locals = ["ts", "bal", "sender", "here"]
+    // The hook's message arguments, the values the fixture's locals are
+    // bound to (with type names), and what the hook returns
+    // (`now() + myBalance()`).
+    type Observed = (Vec<(String, serde_json::Value)>, i64);
+    let observed = |doc: &serde_json::Value| -> Observed {
+        let calls = call_entries_of(doc, "onInternalMessage");
+        assert_eq!(calls.len(), 1, "one onInternalMessage call");
+        let args = calls[0]["args"].as_array().expect("args");
+        let mut values: Vec<(String, serde_json::Value)> = ["balance", "msgValue"]
             .iter()
             .map(|name| {
-                let value = events_of_kind(doc, "step")
-                    .into_iter()
-                    .find_map(|s| step_var(s, name))
-                    .unwrap_or_else(|| panic!("`{name}` is never bound"));
-                (name.to_string(), named_types(doc, value))
+                let arg = args
+                    .iter()
+                    .find(|a| a["varname"] == *name)
+                    .unwrap_or_else(|| panic!("no `{name}` argument in {args:?}"));
+                (format!("arg {name}"), named_types(doc, &arg["value"]))
             })
             .collect();
-        let calls = call_entries_of(doc, "read_context");
-        assert_eq!(calls.len(), 1, "one read_context call");
+        for name in ["ts", "bal", "sender", "here", "from"] {
+            let value = events_of_kind(doc, "step")
+                .into_iter()
+                .find_map(|s| step_var(s, name))
+                .unwrap_or_else(|| panic!("`{name}` is never bound"));
+            values.push((name.to_string(), named_types(doc, value)));
+        }
         let summary = call_exit_of(doc, calls[0])["return_value"]["i"]
             .as_i64()
-            .expect("read_context returns an Int");
-        (locals, summary)
+            .expect("onInternalMessage returns an Int");
+        (values, summary)
     };
-    let expected = |ctx: &ContractContext| -> (Vec<(String, serde_json::Value)>, i64) {
+    let expected = |ctx: &ContractContext| -> Observed {
         let address = |a: StdAddress| {
             serde_json::json!({
                 "kind": "Struct",
@@ -6136,20 +6179,22 @@ fn test_tvm_primitives_test_context_values() {
                 "type": "TolkAddress",
             })
         };
-        let locals = vec![
+        let coin =
+            |nanotons: u64| serde_json::json!({"kind": "Int", "i": nanotons, "type": "coin"});
+        let values = vec![
+            ("arg balance".to_string(), coin(ctx.balance)),
+            ("arg msgValue".to_string(), coin(ctx.msg_value)),
             (
                 "ts".to_string(),
                 serde_json::json!({"kind": "Int", "i": ctx.now, "type": "int"}),
             ),
-            (
-                "bal".to_string(),
-                serde_json::json!({"kind": "Int", "i": ctx.balance, "type": "coin"}),
-            ),
+            ("bal".to_string(), coin(ctx.balance)),
             ("sender".to_string(), address(ctx.sender)),
             ("here".to_string(), address(ctx.address)),
+            ("from".to_string(), address(ctx.sender)),
         ];
         let summary = i64::from(ctx.now) + i64::try_from(ctx.balance).expect("balance");
-        (locals, summary)
+        (values, summary)
     };
 
     let default = ContractContext::default();
@@ -6161,6 +6206,7 @@ fn test_tvm_primitives_test_context_values() {
     let other = ContractContext {
         now: 1_234_567,
         balance: 5_000_000_001,
+        msg_value: 777_000_000,
         address: StdAddress {
             workchain: -1,
             hash: 0x1234_5678,
@@ -6172,6 +6218,7 @@ fn test_tvm_primitives_test_context_values() {
     };
     assert_ne!(other.now, default.now);
     assert_ne!(other.balance, default.balance);
+    assert_ne!(other.msg_value, default.msg_value);
     assert_ne!(other.address, default.address);
     assert_ne!(other.sender, default.sender);
     let Some((doc, _)) = record_with_and_dump_full(NAME, PROGRAM, |src, out| {

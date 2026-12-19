@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use eyre::{eyre, Result};
 use tycho_vm::__export::tycho_types::models::{CurrencyCollection, IntAddr, StdAddr};
+use tycho_vm::__export::tycho_types::num::Tokens;
 use tycho_vm::__export::tycho_types::prelude::{CellBuilder, HashBytes};
 use tycho_vm::{
     GasParams, NoLibraries, OwnedCellSlice, RcStackValue, SmcInfoBase, SmcInfoTonV11,
@@ -173,13 +174,17 @@ impl StdAddress {
 
 /// The contract context a program runs in: what TVM's continuation
 /// register c7 holds for the transaction time, the contract's balance
-/// and address, and the sender of the incoming message.
+/// and address, and the incoming message's value and sender.  A
+/// message hook's arguments come from the same values (see the
+/// tracer's `synthesize_entry_args`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractContext {
     /// Unix time of the transaction (`NOW`).
     pub now: u32,
     /// The contract's balance in nanotons (`BALANCE`).
     pub balance: u64,
+    /// The incoming message's value in nanotons (`INMSG_VALUE`).
+    pub msg_value: u64,
     /// The contract's own address (`MYADDR`).
     pub address: StdAddress,
     /// The incoming message's source address (`INMSG_SRC`).
@@ -189,11 +194,12 @@ pub struct ContractContext {
 impl Default for ContractContext {
     /// The recorder's fixed context, deterministic so traces can be
     /// pinned: time 1_700_000_000, a balance of 2 TON, address
-    /// `0:…BEEF`, and a message from `0:…CAFE`.
+    /// `0:…BEEF`, and a message of 1 TON from `0:…CAFE`.
     fn default() -> Self {
         Self {
             now: 1_700_000_000,
             balance: 2_000_000_000,
+            msg_value: 1_000_000_000,
             address: StdAddress {
                 workchain: 0,
                 hash: 0xBEEF,
@@ -217,6 +223,8 @@ pub enum ContextParam {
     MyAddress,
     /// `INMSG_SRC REWRITESTDADDR`: the sender's workchain and account id.
     Sender,
+    /// `INMSG_VALUE`: the incoming message's value in nanotons.
+    MsgValue,
 }
 
 impl ContextParam {
@@ -227,6 +235,7 @@ impl ContextParam {
             ContextParam::Balance => &[0xf8, 0x27, 0x6f, 0x10],
             ContextParam::MyAddress => &[0xf8, 0x28, 0xfa, 0x44],
             ContextParam::Sender => &[0xf8, 0x92, 0xfa, 0x44],
+            ContextParam::MsgValue => &[0xf8, 0x97],
         }
     }
 }
@@ -239,6 +248,8 @@ impl ContractContext {
             .map_err(|e| eyre!("failed to encode the sender address: {e}"))?;
         let in_msg = UnpackedInMsgSmcInfo {
             src_addr: OwnedCellSlice::new_allow_exotic(sender),
+            original_value: Tokens::new(u128::from(self.msg_value)),
+            remaining_value: CurrencyCollection::new(u128::from(self.msg_value)),
             ..Default::default()
         };
         Ok(SmcInfoBase::new()
@@ -253,8 +264,8 @@ impl ContractContext {
 
     /// Run `param`'s instructions on TVM with this context in c7 and
     /// return the integers they leave on the stack, bottom first: the
-    /// value itself for `Now` / `Balance`, the workchain and the
-    /// account id for an address.
+    /// value itself for `Now` / `Balance` / `MsgValue`, the workchain
+    /// and the account id for an address.
     pub fn read(&self, param: ContextParam) -> Result<Vec<i64>> {
         let code = TvmProgram {
             bytes: param.code().to_vec(),
@@ -810,13 +821,14 @@ mod tests {
     use super::*;
 
     /// Each context value is read back by TVM from c7: whatever the
-    /// context holds is what `NOW`, `BALANCE`, `MYADDR` and `INMSG_SRC`
-    /// return, including a masterchain address.
+    /// context holds is what `NOW`, `BALANCE`, `INMSG_VALUE`, `MYADDR`
+    /// and `INMSG_SRC` return, including a masterchain address.
     #[test]
     fn test_context_read_from_c7() {
         let ctx = ContractContext {
             now: 1_234_567,
             balance: 5_000_000_001,
+            msg_value: 777_000_000,
             address: StdAddress {
                 workchain: -1,
                 hash: 0x1234_5678_9abc,
@@ -836,6 +848,7 @@ mod tests {
             vec![-1, 0x1234_5678_9abc]
         );
         assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![0, 42]);
+        assert_eq!(ctx.read(ContextParam::MsgValue).unwrap(), vec![777_000_000]);
     }
 
     /// The recorder's default context reads back as the documented
@@ -850,6 +863,10 @@ mod tests {
         );
         assert_eq!(ctx.read(ContextParam::MyAddress).unwrap(), vec![0, 0xBEEF]);
         assert_eq!(ctx.read(ContextParam::Sender).unwrap(), vec![0, 0xCAFE]);
+        assert_eq!(
+            ctx.read(ContextParam::MsgValue).unwrap(),
+            vec![1_000_000_000]
+        );
     }
 
     #[test]

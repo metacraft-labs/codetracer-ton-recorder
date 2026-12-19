@@ -676,8 +676,8 @@ impl TolkTracer {
 
         // No main() declared: fall back to TON's actual entry points.
         // Tolk contracts may declare either or both of these hooks;
-        // we drive each one in canonical order with synthesised
-        // arguments (see `synthesize_entry_arg`) so the body executes
+        // we drive each one in canonical order with the arguments TVM
+        // would pass it (see `synthesize_entry_args`) so the body executes
         // and surfaces step + var events.
         let entry_names = ["onInternalMessage", "onExternalMessage"];
         let present: Vec<&str> = entry_names
@@ -694,8 +694,29 @@ impl TolkTracer {
             ));
         }
 
+        // What TVM hands a message hook comes from the contract context
+        // in c7, read the way the program's own primitives read it: the
+        // contract's balance (`myBalance()`), the message's value, and
+        // its sender (`msgSender()`).
+        let balance = self.read_context_int(ContextParam::Balance)?;
+        let msg_value = self.read_context_int(ContextParam::MsgValue)?;
+        let sender = match self.context.read(ContextParam::Sender)?.as_slice() {
+            [workchain, hash] => (*workchain, *hash),
+            other => return Err(eyre!("msgSender(): unexpected TVM stack {other:?}")),
+        };
+
         for name in present.iter() {
             let entry_fn = func_map.get(*name).expect("present-filter");
+            // An external message carries no value.
+            let message = HookMessage {
+                balance,
+                value: if *name == "onExternalMessage" {
+                    0
+                } else {
+                    msg_value
+                },
+                sender,
+            };
             // A TON entry hook is the transaction's real entry function,
             // so each invocation opens its own frame directly under the
             // writer's `<toplevel>` root: a call_entry carrying the
@@ -725,19 +746,10 @@ impl TolkTracer {
                 _ => vec![None],
             };
             for op in op_codes {
-                // Honour the declared parameter type when synthesising
-                // each actual: `coin` / `address` / `cell` / `slice`
-                // lift to representative TVM-context values so the
-                // body's `loadAddress()` / `loadInt()` /
-                // `myBalance + msgValue` arithmetic can compute
-                // meaningful results.  See `synthesize_entry_arg` for
-                // the per-type schedule and the per-message op_code
-                // override.
-                let args: Vec<Value> = entry_fn
-                    .params
-                    .iter()
-                    .map(|(_, ty)| synthesize_entry_arg(ty, op))
-                    .collect();
+                // Each formal takes the value TVM passes in its stack
+                // slot (see `synthesize_entry_args`), with the
+                // per-message op_code as the body's first item.
+                let args = synthesize_entry_args(&entry_fn.params, &message, op);
                 self.evaluate_function(
                     source_path,
                     entry_fn,
@@ -751,6 +763,15 @@ impl TolkTracer {
         }
 
         Ok(())
+    }
+
+    /// Read a context value that is a single integer (`Now`,
+    /// `Balance`, `MsgValue`) from c7 on TVM.
+    fn read_context_int(&self, param: ContextParam) -> Result<i64> {
+        match self.context.read(param)?.as_slice() {
+            [value] => Ok(*value),
+            other => Err(eyre!("{param:?}: unexpected TVM stack {other:?}")),
+        }
     }
 
     /// The `ValueRecord` a binding (or a later assignment to it)
@@ -3088,42 +3109,102 @@ fn inferred_type_of(value: &Value) -> Option<String> {
     }
 }
 
-/// Synthesise a representative actual for a contract entry-point
-/// formal parameter, honouring the declared TVM type so the body's
-/// downstream operations (`loadAddress()`, `myBalance + msgValue`,
-/// `msgBody.loadInt(32)`) compute meaningful results instead of
-/// degenerating to zero-default placeholders.
+/// What TVM hands a message hook, read from the contract context in
+/// c7: the contract's balance, the message's value (0 for an external
+/// message) and the message's sender as (workchain, account id).
+struct HookMessage {
+    balance: i64,
+    value: i64,
+    sender: (i64, i64),
+}
+
+/// The actuals of a message hook.  TVM calls `onInternalMessage` /
+/// `onExternalMessage` with four values on the stack, the body on top:
+/// the contract's balance, the message's value, the full message cell
+/// and the body slice.  A hook declares the top N of them
+/// (`onInternalMessage(msgBody: slice)` takes the body alone), so its
+/// formal `i` of `N` takes slot `4 - N + i`:
 ///
-/// `msg_op_code` is the per-message override threaded by the
-/// multi-message dispatcher (see `evaluate_program`): when present
-/// it becomes the first int payload of the synthesised `msgBody:
-/// slice`, so the body's `op = msgBody.loadInt(32)` dispatch routes
-/// through a different branch on each call.  When absent (the
-/// single-shot path), `slice` synthesises empty.
+///   * the balance and the value as `coin` (an `int` formal takes them
+///     as an `int`);
+///   * the full message as a cell holding the sender's address, which
+///     `msgFull.beginParse().loadAddress()` reads back;
+///   * the body as a slice whose first item is `msg_op_code` when the
+///     multi-message dispatcher threads one (see `evaluate_program`),
+///     so `msgBody.loadInt(32)` routes each message to its own branch,
+///     and empty otherwise.
 ///
-/// The exact integer values are recorder-side conventions chosen for
-/// strict-test pinning: `coin = 1_000_000_000` (one TON in nanoton),
-/// `address = (0, 0xBEEF)`, `cell = [0xCAFE]` so `cell.beginParse().
-/// loadAddress()` reads the address (0, 51966 = 0xCAFE).
-fn synthesize_entry_arg(param_type: &str, msg_op_code: Option<i64>) -> Value {
-    match param_type {
-        "coin" => Value::Coin(1_000_000_000),
+/// A formal whose declared type cannot hold its slot's value (an `int`
+/// in the body's slot), or that lies below the four slots, takes its
+/// type's zero.
+fn synthesize_entry_args(
+    params: &[(String, String)],
+    message: &HookMessage,
+    msg_op_code: Option<i64>,
+) -> Vec<Value> {
+    let count = params.len();
+    params
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, ty))| {
+            let slot_value = match (idx + 4).checked_sub(count) {
+                Some(0) => Some(Value::Coin(message.balance)),
+                Some(1) => Some(Value::Coin(message.value)),
+                Some(2) => Some(Value::Cell(CellData {
+                    items: vec![CellItem::Address {
+                        workchain: message.sender.0,
+                        hash: message.sender.1,
+                    }],
+                    refs: Vec::new(),
+                })),
+                Some(3) => Some(Value::Slice {
+                    data: CellData {
+                        items: msg_op_code.map(CellItem::Int).into_iter().collect(),
+                        refs: Vec::new(),
+                    },
+                    pos: 0,
+                    ref_pos: 0,
+                }),
+                _ => None,
+            };
+            match slot_value {
+                Some(value) if declared_type_holds(ty, &value) => lift_to_declared_type(ty, value),
+                _ => zero_of_type(ty),
+            }
+        })
+        .collect()
+}
+
+/// Whether a formal declared `type_name` can take `value`: `int` and
+/// `coin` take a coin amount, `cell` a cell, `slice` a slice.  A name
+/// the recorder does not model (an alias) takes any value.
+fn declared_type_holds(type_name: &str, value: &Value) -> bool {
+    match (type_name, value) {
+        ("int" | "coin", Value::Coin(_)) => true,
+        ("cell", Value::Cell(_)) => true,
+        ("slice", Value::Slice { .. }) => true,
+        ("int" | "coin" | "cell" | "slice" | "builder" | "address" | "bool", _) => false,
+        _ => true,
+    }
+}
+
+/// A declared type's zero value: `0` for `int` (and any name the
+/// recorder does not model), `0` nanotons for `coin`, the address
+/// `0:0`, and an empty cell, slice or builder.
+fn zero_of_type(type_name: &str) -> Value {
+    match type_name {
+        "coin" => Value::Coin(0),
         "address" => Value::Address {
             workchain: 0,
-            hash: 0xBEEF,
+            hash: 0,
         },
-        "cell" => Value::Cell(CellData {
-            items: vec![CellItem::Int(0xCAFE)],
-            refs: Vec::new(),
-        }),
+        "cell" => Value::Cell(CellData::default()),
         "slice" => Value::Slice {
-            data: CellData {
-                items: msg_op_code.map(CellItem::Int).into_iter().collect(),
-                refs: Vec::new(),
-            },
+            data: CellData::default(),
             pos: 0,
             ref_pos: 0,
         },
+        "builder" => Value::Builder(CellData::default()),
         _ => Value::Int(0),
     }
 }
@@ -4082,6 +4163,94 @@ fun main(): int {
         );
         assert_eq!(inferred_type_of(&Value::Coin(1)), Some("coin".to_string()));
         assert_eq!(inferred_type_of(&Value::Int(1)), None);
+    }
+
+    /// A message hook's formals take TVM's stack slots from the top:
+    /// four formals take the balance, the value, the message cell
+    /// (holding the sender) and the body; fewer take the top ones; an
+    /// `int` declared in a slot that holds no amount, and a formal below
+    /// the four slots, take their type's zero.
+    #[test]
+    fn test_synthesize_entry_args_follows_the_tvm_stack() {
+        let message = HookMessage {
+            balance: 2_000,
+            value: 500,
+            sender: (0, 0xCAFE),
+        };
+        let formals = |types: &[&str]| -> Vec<(String, String)> {
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (format!("p{i}"), t.to_string()))
+                .collect()
+        };
+        let render = |args: Vec<Value>| -> Vec<String> {
+            args.into_iter().map(|v| format!("{v:?}")).collect()
+        };
+        let sender_cell = format!(
+            "{:?}",
+            Value::Cell(CellData {
+                items: vec![CellItem::Address {
+                    workchain: 0,
+                    hash: 0xCAFE,
+                }],
+                refs: Vec::new(),
+            })
+        );
+        let body = |op: Option<i64>| {
+            format!(
+                "{:?}",
+                Value::Slice {
+                    data: CellData {
+                        items: op.map(CellItem::Int).into_iter().collect(),
+                        refs: Vec::new(),
+                    },
+                    pos: 0,
+                    ref_pos: 0,
+                }
+            )
+        };
+        assert_eq!(
+            render(synthesize_entry_args(
+                &formals(&["coin", "int", "cell", "slice"]),
+                &message,
+                Some(7)
+            )),
+            vec![
+                "Coin(2000)".to_string(),
+                "Int(500)".to_string(),
+                sender_cell.clone(),
+                body(Some(7)),
+            ]
+        );
+        assert_eq!(
+            render(synthesize_entry_args(&formals(&["slice"]), &message, None)),
+            vec![body(None)]
+        );
+        assert_eq!(
+            render(synthesize_entry_args(
+                &formals(&["cell", "slice"]),
+                &message,
+                None
+            )),
+            vec![sender_cell, body(None)]
+        );
+        assert_eq!(
+            render(synthesize_entry_args(&formals(&["int"]), &message, None)),
+            vec!["Int(0)".to_string()]
+        );
+        assert_eq!(
+            render(synthesize_entry_args(
+                &formals(&["address", "coin", "coin", "cell", "slice"]),
+                &message,
+                None
+            ))[..3],
+            [
+                "Address { workchain: 0, hash: 0 }".to_string(),
+                "Coin(2000)".to_string(),
+                "Coin(500)".to_string(),
+            ]
+        );
     }
 
     /// Every guard spelling parses to a `GatedThrow` that keeps the
