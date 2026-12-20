@@ -7044,6 +7044,68 @@ fun main(): int {
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
+/// A mutating method reached through a field (`bag.items.push(1);`,
+/// `bag.reader.loadInt(8)`) updates that field of the local in place, as
+/// Tolk's `mutate self` does on an lvalue: the push statement records
+/// the whole `bag` with its grown `items`, `bag.count()` sees all three
+/// items, and the second load reads the second item.
+#[test]
+fn test_a_mutating_method_updates_a_field_in_place() {
+    const SOURCE: &str = "struct Bag {
+    items: tuple;
+    reader: slice;
+}
+
+fun (self Bag) count(): int {
+    return self.items.size();
+}
+
+fun compute(): int {
+    var cs: slice = beginCell().storeInt(5, 8).storeInt(6, 8).endCell().beginParse();
+    var bag: Bag = Bag { items: createEmptyTuple(), reader: cs };
+    bag.items.push(1);
+    bag.items.push(2);
+    bag.items.push(3);
+    var n: int = bag.count();
+    var a: int = bag.reader.loadInt(8);
+    var b: int = bag.reader.loadInt(8);
+    return n * 100 + a * 10 + b;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_a_mutating_method_updates_a_field_in_place",
+        "field_mutation.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    let items_of = |bag: &serde_json::Value| -> Vec<i64> {
+        assert_eq!(bag["kind"], "Struct", "bag: {bag}");
+        let items = &bag["field_values"][0];
+        assert_eq!(
+            (&items["kind"], &items["type"]),
+            (&serde_json::json!("Sequence"), &serde_json::json!("tuple")),
+            "bag.items: {items}"
+        );
+        int_payloads(items["elements"].as_array().expect("elements"))
+    };
+    let bags: Vec<Vec<i64>> = values_of(&doc, "bag").iter().map(items_of).collect();
+    assert_eq!(
+        bags,
+        vec![vec![], vec![1], vec![1, 2], vec![1, 2, 3]],
+        "`bag.items` when bound, then after each push"
+    );
+    assert_eq!(int_payloads(&values_of(&doc, "n")), vec![3], "n");
+    assert_eq!(int_payloads(&values_of(&doc, "a")), vec![5], "a");
+    assert_eq!(int_payloads(&values_of(&doc, "b")), vec![6], "b");
+    assert_eq!(int_returns(&doc, "Bag.count"), vec![3], "Bag.count returns");
+    assert_eq!(int_returns(&doc, "compute"), vec![356], "compute returns");
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================

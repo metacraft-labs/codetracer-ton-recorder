@@ -1771,13 +1771,13 @@ impl TolkTracer {
                 // method-chain mutations on a builder, etc.).  The
                 // returned value is intentionally discarded.
                 self.step(source_path, *line);
-                // A method call on a local (`items.push(10);`) can
-                // update that local in place; its new value is recorded
-                // at this statement's step, so the trace never holds a
-                // stale one.
+                // A method call on a local or a field of one
+                // (`items.push(10);`, `bag.items.push(10);`) can update
+                // that local in place; its new value is recorded at this
+                // statement's step.
                 let receiver = parse_method_call(expr)
-                    .map(|(lhs, _, _)| lhs.trim().to_string())
-                    .filter(|lhs| is_simple_identifier(lhs));
+                    .and_then(|(lhs, _, _)| place_root(lhs))
+                    .map(str::to_string);
                 let before = receiver.as_ref().and_then(|name| env.get(name)).cloned();
                 let _ = self.eval_expr_to_value(expr, env, source_path, func_map)?;
                 if let Some(name) = receiver {
@@ -2186,15 +2186,12 @@ impl TolkTracer {
                         pos: pos + 1,
                         ref_pos,
                     };
-                    // If the LHS was a simple identifier, mutate the
-                    // env so subsequent loads advance the cursor.
-                    // Anything more complex (chained calls,
-                    // expressions) just yields the value — the caller
-                    // can't observe the slice anyway.
-                    let lhs_ident = lhs_str.trim();
-                    if is_simple_identifier(lhs_ident) {
-                        env.insert(lhs_ident.to_string(), new_slice);
-                    }
+                    // When the LHS names a local or a field of one,
+                    // update it in place so later loads advance the
+                    // cursor.  Anything else (a chained call) just
+                    // yields the value — nothing can observe that
+                    // slice afterwards.
+                    assign_place(env, lhs_str, new_slice);
                     return Ok(Some(value));
                 }
                 // `loadRef()` / `loadMaybeRef()`: pop the next ref from
@@ -2202,9 +2199,9 @@ impl TolkTracer {
                 // maybe-ref as `null`; an exhausted queue (or `loadRef`
                 // on an absent ref) reads as an empty Cell, matching
                 // the recorder's "best-effort, never panic" discipline.
-                // As with the item loaders, mutate the env when the LHS
-                // is a simple identifier so subsequent loads see the
-                // advanced ref cursor.
+                // As with the item loaders, update the LHS in place
+                // when it names a local or a field of one, so later
+                // loads see the advanced ref cursor.
                 "loadRef" | "loadMaybeRef" => {
                     let Value::Slice { data, pos, ref_pos } = base else {
                         return Ok(None);
@@ -2215,10 +2212,7 @@ impl TolkTracer {
                         pos,
                         ref_pos: ref_pos + 1,
                     };
-                    let lhs_ident = lhs_str.trim();
-                    if is_simple_identifier(lhs_ident) {
-                        env.insert(lhs_ident.to_string(), new_slice);
-                    }
+                    assign_place(env, lhs_str, new_slice);
                     let cell = match (method, popped) {
                         (_, Some(Some(cell))) => Some(cell),
                         ("loadMaybeRef", Some(None)) => None,
@@ -2235,7 +2229,8 @@ impl TolkTracer {
                     }));
                 }
                 // A TVM `tuple`: `push(v)` appends in place (the
-                // receiver, when a local, is updated in the env),
+                // receiver, when it names a local or a field of one,
+                // is updated in the env),
                 // `size()` counts the items and `get<T>(i)` reads one.
                 // TVM refuses an index past the end with a range-check
                 // error (exit code 5); the recorder reports it like any
@@ -2255,10 +2250,7 @@ impl TolkTracer {
                                 return Ok(None);
                             };
                             items.push(v);
-                            let lhs_ident = lhs_str.trim();
-                            if is_simple_identifier(lhs_ident) {
-                                env.insert(lhs_ident.to_string(), Value::TvmTuple(items));
-                            }
+                            assign_place(env, lhs_str, Value::TvmTuple(items));
                             Ok(Some(Value::Null))
                         }
                         "size" => Ok(Some(Value::Int(items.len() as i64))),
@@ -2411,6 +2403,66 @@ fn value_env_to_i64_map(env: &HashMap<String, Value>) -> HashMap<String, i64> {
     env.iter()
         .filter_map(|(k, v)| v.as_i64().map(|i| (k.clone(), i)))
         .collect()
+}
+
+/// The local a place path starts from: `bag` for `bag`, `bag.items` or
+/// `pair.0`, when every segment after it is a field name or an index.
+/// `None` for anything else (a call result, an expression).
+fn place_root(place: &str) -> Option<&str> {
+    let mut segments = place.split('.').map(str::trim);
+    let root = segments.next().filter(|root| is_simple_identifier(root))?;
+    segments
+        .all(|segment| is_simple_identifier(segment) || segment.parse::<usize>().is_ok())
+        .then_some(root)
+}
+
+/// Store `value` in the place `place` names — a local (`items`) or a
+/// field of one at any depth (`bag.items`, `pair.0`) — the way a
+/// mutating method (`push`, `load*`) updates its receiver in place.  A
+/// nullable place that holds a value keeps its `T?` type.  Returns
+/// `false`, changing nothing, when `place` is not such a path (a call
+/// result, which nothing can observe afterwards) or names a field the
+/// local does not have.
+fn assign_place(env: &mut HashMap<String, Value>, place: &str, value: Value) -> bool {
+    let Some(root) = place_root(place) else {
+        return false;
+    };
+    let path: Vec<&str> = place.split('.').map(str::trim).skip(1).collect();
+    if path.is_empty() && !env.contains_key(root) {
+        env.insert(root.to_string(), value);
+        return true;
+    }
+    let Some(mut slot) = env.get_mut(root) else {
+        return false;
+    };
+    for segment in path {
+        slot = match slot {
+            Value::Struct { fields, .. } => {
+                match fields.iter_mut().find(|(name, _)| name == segment) {
+                    Some((_, field)) => field,
+                    None => return false,
+                }
+            }
+            Value::Tuple(elements) => {
+                match segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| elements.get_mut(i))
+                {
+                    Some(element) => element,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+    }
+    match slot {
+        Value::Nullable {
+            value: Some(inner), ..
+        } => **inner = value,
+        other => *other = value,
+    }
+    true
 }
 
 /// Strip Tolk's value-level `as <T>` cast suffix from an expression.
