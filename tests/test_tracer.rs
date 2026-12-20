@@ -6933,6 +6933,117 @@ fun main(): int {
     );
 }
 
+/// Record `source`, written to a temporary `file_name`, through
+/// `TolkTracer::trace_program`.  Returns the ct-print document, the
+/// program's path (for `line_of`) and the directory holding the
+/// program, which must outlive both.
+fn record_inline(
+    test_name: &str,
+    file_name: &str,
+    source: &'static str,
+) -> Option<(serde_json::Value, PathBuf, tempfile::TempDir)> {
+    use codetracer_ton_recorder::tracer::TolkTracer;
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp_dir.path().join(file_name);
+    std::fs::write(&source_path, source).expect("write the program");
+    let (doc, _) = record_with_and_dump_full(
+        test_name,
+        source_path.to_str().expect("utf-8 path"),
+        |src, out| TolkTracer::trace_program(src, source, out),
+    )?;
+    Some((doc, source_path, tmp_dir))
+}
+
+/// Every value recorded for the variable `name`, in emission order,
+/// with type ids replaced by type names (see `named_types`).
+fn values_of(doc: &serde_json::Value, name: &str) -> Vec<serde_json::Value> {
+    events_of_kind(doc, "step")
+        .into_iter()
+        .flat_map(|s| s["vars"].as_array().into_iter().flatten())
+        .filter(|v| v["varname"] == name)
+        .map(|v| named_types(doc, &v["value"]))
+        .collect()
+}
+
+/// The `Int` payloads of `values`, which must all be `int` Ints.
+fn int_payloads(values: &[serde_json::Value]) -> Vec<i64> {
+    values
+        .iter()
+        .map(|v| {
+            assert_eq!(
+                (&v["kind"], &v["type"]),
+                (&serde_json::json!("Int"), &serde_json::json!("int")),
+                "an int: {v}"
+            );
+            v["i"].as_i64().expect("Int.i")
+        })
+        .collect()
+}
+
+/// What `function`'s calls returned, in call order, as `int` payloads.
+fn int_returns(doc: &serde_json::Value, function: &str) -> Vec<i64> {
+    let values: Vec<serde_json::Value> = call_entries_of(doc, function)
+        .into_iter()
+        .map(|entry| named_types(doc, &call_exit_of(doc, entry)["return_value"]))
+        .collect();
+    int_payloads(&values)
+}
+
+/// `x == null` / `x != null` (either way round) test whether a nullable
+/// local holds a value: each `if` takes its branch exactly when Tolk
+/// would, so `total` collects 1 + 2 + 16 and never the 4 or the 8.
+#[test]
+fn test_null_comparisons_pick_their_branches() {
+    const SOURCE: &str = "fun bonus_for(level: int): int? {
+    if (level > 1) {
+        return 30;
+    }
+    return null;
+}
+
+fun compute(): int {
+    var total: int = 0;
+    var hit: int? = bonus_for(2);
+    var miss: int? = bonus_for(0);
+    if (hit != null) {
+        total = total + 1;
+    }
+    if (miss == null) {
+        total = total + 2;
+    }
+    if (hit == null) {
+        total = total + 4;
+    }
+    if (miss != null) {
+        total = total + 8;
+    }
+    if (null == miss) {
+        total = total + 16;
+    }
+    return total;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_null_comparisons_pick_their_branches",
+        "null_checks.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        int_payloads(&values_of(&doc, "total")),
+        vec![0, 1, 3, 19],
+        "`total` after each branch taken"
+    );
+    assert_eq!(int_returns(&doc, "compute"), vec![19], "compute returns");
+    assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================

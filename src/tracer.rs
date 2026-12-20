@@ -1408,6 +1408,24 @@ impl TolkTracer {
         if expr == "null" {
             return Ok(Some(Value::Null));
         }
+        // `x == null` / `x != null`, either way round: whether a
+        // nullable holds a value (TVM's `ISNULL`).  The int-only
+        // arithmetic pipeline below has no `null` to compare with, and
+        // a comparison it cannot evaluate would read as false.
+        if let Some((lhs, negated, rhs)) = split_top_level_equality(expr) {
+            let operand = match (lhs, rhs) {
+                ("null", other) | (other, "null") => Some(other),
+                _ => None,
+            };
+            if let Some(operand) = operand {
+                let Some(value) = self.eval_expr_to_value(operand, env, source_path, func_map)?
+                else {
+                    return Ok(None);
+                };
+                let is_null = matches!(value, Value::Null | Value::Nullable { value: None, .. });
+                return Ok(Some(Value::Int(i64::from(is_null != negated))));
+            }
+        }
 
         // 0. Method-chain calls (`<lhs>.<method>(<args>)`) and TON
         // global helpers (`beginCell()`, `set_data(...)`,
@@ -4007,6 +4025,35 @@ fn generic_args(s: &str) -> Vec<String> {
         out.push(last.to_string());
     }
     out
+}
+
+/// Split `expr` at its first top-level `==` or `!=` (outside every
+/// bracket): `(lhs, negated, rhs)`, both sides trimmed, with `negated`
+/// set for `!=`.  `<=` / `>=` are not equalities.
+fn split_top_level_equality(expr: &str) -> Option<(&str, bool, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..bytes.len().saturating_sub(1) {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' | b'!' if depth == 0 && bytes[i + 1] == b'=' => {
+                let preceded_by_operator =
+                    i > 0 && matches!(bytes[i - 1], b'<' | b'>' | b'=' | b'!');
+                let followed_by_equals = bytes.get(i + 2) == Some(&b'=');
+                if preceded_by_operator || followed_by_equals {
+                    continue;
+                }
+                let (lhs, rhs) = (expr[..i].trim(), expr[i + 2..].trim());
+                if lhs.is_empty() || rhs.is_empty() {
+                    return None;
+                }
+                return Some((lhs, bytes[i] == b'!', rhs));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Find a top-level `.` separator between a left-hand expression and a
