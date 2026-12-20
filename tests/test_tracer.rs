@@ -7448,6 +7448,84 @@ fun main(): int {
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
+/// A bracketed receiver or base is the expression inside the brackets:
+/// `(cs).loadInt(8)` reads from `cs` and moves its cursor, as the second
+/// read shows; `(make()).n` reads a call's field; `(bag.items).push(9)`
+/// grows the field in place; `(bag as Bag).n` reads through a cast.
+#[test]
+fn test_bracketed_receivers_resolve() {
+    const SOURCE: &str = "struct Bag {
+    items: tuple;
+    n: int;
+}
+
+fun make(): Bag {
+    return Bag { items: createEmptyTuple(), n: 4 };
+}
+
+fun compute(): int {
+    var cs: slice = beginCell().storeInt(5, 8).storeInt(7, 8).endCell().beginParse();
+    var a: int = (cs).loadInt(8);
+    var b: int = (cs).loadInt(8);
+    var c: int = (make()).n + 1;
+    var bag: Bag = make();
+    (bag.items).push(9);
+    var e: int = (bag as Bag).n + (bag.items).size();
+    return a + b + c + e;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_bracketed_receivers_resolve",
+        "bracketed_receivers.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    for (name, expected) in [
+        ("a", vec![5]),
+        ("b", vec![7]),
+        ("c", vec![5]),
+        ("e", vec![5]),
+    ] {
+        assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
+    }
+    let cursors: Vec<serde_json::Value> = values_of(&doc, "cs")
+        .iter()
+        .map(|v| v["r"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        vec![
+            serde_json::json!("Slice([5, 7]) @0/r0"),
+            serde_json::json!("Slice([5, 7]) @1/r0"),
+            serde_json::json!("Slice([5, 7]) @2/r0"),
+        ],
+        "cs when bound, then after each load"
+    );
+    let items: Vec<Vec<i64>> = values_of(&doc, "bag")
+        .iter()
+        .map(|bag| {
+            int_payloads(
+                bag["field_values"][0]["elements"]
+                    .as_array()
+                    .expect("items"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        vec![vec![], vec![9]],
+        "bag.items when bound, then after the push"
+    );
+    assert_eq!(call_entries_of(&doc, "make").len(), 2, "make calls");
+    assert_eq!(int_returns(&doc, "compute"), vec![22], "compute returns");
+    assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================

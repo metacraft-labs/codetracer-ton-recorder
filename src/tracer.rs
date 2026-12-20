@@ -1452,6 +1452,10 @@ impl TolkTracer {
         if expr.is_empty() {
             return Ok(None);
         }
+        // `(e)` is `e`.
+        if let Some(inner) = strip_enclosing_parens(expr) {
+            return self.eval_expr_to_value(inner, env, source_path, func_map);
+        }
 
         // 0a. String slice literals — Tolk's `"abc"` (UTF-8 text) and
         // `0x"abcd"` (hex bytes).  Both lift to `Value::SliceLit`
@@ -2491,15 +2495,28 @@ fn value_env_to_i64_map(env: &HashMap<String, Value>) -> HashMap<String, i64> {
         .collect()
 }
 
-/// The local a place path starts from: `bag` for `bag`, `bag.items` or
-/// `pair.0`, when every segment after it is a field name or an index.
-/// `None` for anything else (a call result, an expression).
-fn place_root(place: &str) -> Option<&str> {
+/// The local a place path starts from and the field names or indices
+/// below it: `bag` and [] for `bag`, `bag` and [`items`] for
+/// `bag.items`, `pair` and [`0`] for `pair.0`.  Brackets around the
+/// place or its local name the same place (`(cs)`, `(bag).items`,
+/// `(bag.items)`).  `None` for anything else (a call result, an
+/// expression).
+fn place_path(place: &str) -> Option<(&str, Vec<&str>)> {
+    let mut place = place.trim();
+    while let Some(inner) = strip_enclosing_parens(place) {
+        place = inner;
+    }
     let mut segments = place.split('.').map(str::trim);
-    let root = segments.next().filter(|root| is_simple_identifier(root))?;
-    segments
-        .all(|segment| is_simple_identifier(segment) || segment.parse::<usize>().is_ok())
-        .then_some(root)
+    let mut root = segments.next()?;
+    while let Some(inner) = strip_enclosing_parens(root) {
+        root = inner;
+    }
+    let path: Vec<&str> = segments.collect();
+    (is_simple_identifier(root)
+        && path
+            .iter()
+            .all(|segment| is_simple_identifier(segment) || segment.parse::<usize>().is_ok()))
+    .then_some((root, path))
 }
 
 /// Store `value` in the place `place` names — a local (`items`) or a
@@ -2510,10 +2527,9 @@ fn place_root(place: &str) -> Option<&str> {
 /// result, which nothing can observe afterwards) or names a field the
 /// local does not have.
 fn assign_place(env: &mut HashMap<String, Value>, place: &str, value: Value) -> bool {
-    let Some(root) = place_root(place) else {
+    let Some((root, path)) = place_path(place) else {
         return false;
     };
-    let path: Vec<&str> = place.split('.').map(str::trim).skip(1).collect();
     if path.is_empty() && !env.contains_key(root) {
         env.insert(root.to_string(), value);
         return true;
@@ -4240,15 +4256,16 @@ fn split_top_level_equality(expr: &str) -> Option<(&str, bool, &str)> {
     None
 }
 
-/// The calls written inside a larger expression, as byte ranges in
-/// source order.  Each range is one postfix chain — an identifier
-/// followed by any `<T>` type arguments, `(args)` calls and `.name`
-/// segments — that makes at least one call: `t.size()`, `twice(3)`,
-/// `bag.items.size()`, `t.get<int>(0)`, `make().x`.  A call's arguments
-/// belong to its range, so a call inside them is not listed apart.
+/// The sub-expressions of a larger expression that the resolver must
+/// evaluate before TVM's arithmetic can, as byte ranges in source order:
+/// each postfix chain — an identifier followed by any `<T>` type
+/// arguments, `(args)` calls and `.name` segments — that makes at least
+/// one call (`t.size()`, `twice(3)`, `bag.items.size()`,
+/// `t.get<int>(0)`, `make().x`), and each chain whose head is bracketed
+/// (`(make()).n`, `(bag.items).size()`).  A call's arguments belong to
+/// its range, so a call inside them is not listed apart.
 fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = expr.as_bytes();
-    let ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut spans = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -4260,41 +4277,76 @@ fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
                 .map_or(bytes.len(), |quote| i + quote + 2);
             continue;
         }
+        if b == b'(' {
+            if let Some(close) = matching_paren(bytes, i) {
+                let mut calls = false;
+                let end = postfix_tail(bytes, close + 1, &mut calls);
+                if end > close + 1 {
+                    spans.push(i..end);
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
         let starts_word = (b.is_ascii_alphabetic() || b == b'_')
-            && (i == 0 || !(ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
+            && (i == 0 || !(is_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
         if !starts_word {
             i += 1;
             continue;
         }
-        let start = i;
-        let mut end = i;
         let mut calls = false;
-        loop {
-            while end < bytes.len() && ident_byte(bytes[end]) {
-                end += 1;
-            }
-            if let Some(close) = generic_args_end(bytes, end) {
-                end = close + 1;
-            }
-            while let Some(close) = (bytes.get(end) == Some(&b'('))
-                .then(|| matching_paren(bytes, end))
-                .flatten()
-            {
-                end = close + 1;
-                calls = true;
-            }
-            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(|&b| ident_byte(b)) {
-                end += 1;
-                continue;
-            }
-            break;
-        }
+        let end = postfix_tail(bytes, i, &mut calls);
         if calls {
-            spans.push(start..end);
+            spans.push(i..end);
         }
         i = end;
     }
     spans
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Where the postfix chain continuing at `start` ends: past the
+/// identifier there, any `<T>` type arguments, `(args)` calls and
+/// `.name` segments.  `calls` is set when the chain makes a call.
+fn postfix_tail(bytes: &[u8], start: usize, calls: &mut bool) -> usize {
+    let mut end = start;
+    loop {
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if let Some(close) = generic_args_end(bytes, end) {
+            end = close + 1;
+        }
+        while let Some(close) = (bytes.get(end) == Some(&b'('))
+            .then(|| matching_paren(bytes, end))
+            .flatten()
+        {
+            end = close + 1;
+            *calls = true;
+        }
+        if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(|&b| is_ident_byte(b)) {
+            end += 1;
+            continue;
+        }
+        return end;
+    }
+}
+
+/// `e` for an expression written `(e)`: one bracketed operand, not a
+/// tensor `(a, b)` or the empty `()`.
+fn strip_enclosing_parens(expr: &str) -> Option<&str> {
+    let expr = expr.trim();
+    let bytes = expr.as_bytes();
+    if bytes.first() != Some(&b'(') || matching_paren(bytes, 0) != Some(bytes.len() - 1) {
+        return None;
+    }
+    let inner = expr[1..expr.len() - 1].trim();
+    (!inner.is_empty() && split_top_level_commas(inner).len() == 1).then_some(inner)
 }
 
 /// The index of the `)` that closes the `(` at `open`.
@@ -5002,5 +5054,37 @@ fun main(): int {
         let known = HashMap::new();
         assert_eq!(tvm_eval_expr("true", &known), Some(1));
         assert_eq!(tvm_eval_expr("false", &known), Some(0));
+    }
+
+    #[test]
+    fn test_brackets_around_an_operand_or_a_place() {
+        assert_eq!(strip_enclosing_parens("(x == null)"), Some("x == null"));
+        assert_eq!(strip_enclosing_parens("((cs))"), Some("(cs)"));
+        for expr in ["(a) + (b)", "(a, b)", "()", "f(a)"] {
+            assert_eq!(strip_enclosing_parens(expr), None, "{expr}");
+        }
+        assert_eq!(place_path("bag.items"), Some(("bag", vec!["items"])));
+        assert_eq!(place_path("pair.0"), Some(("pair", vec!["0"])));
+        assert_eq!(place_path("(cs)"), Some(("cs", vec![])));
+        assert_eq!(place_path("(bag).items"), Some(("bag", vec!["items"])));
+        assert_eq!(place_path("(bag.items)"), Some(("bag", vec!["items"])));
+        assert_eq!(place_path("make().items"), None);
+    }
+
+    #[test]
+    fn test_nested_call_spans_cover_calls_and_bracketed_heads() {
+        let spans = |expr: &str| -> Vec<String> {
+            nested_call_spans(expr)
+                .into_iter()
+                .map(|span| expr[span].to_string())
+                .collect()
+        };
+        assert_eq!(
+            spans("t.get<int>(0) + twice(3)"),
+            vec!["t.get<int>(0)", "twice(3)"]
+        );
+        assert_eq!(spans("(make()).n + 1"), vec!["(make()).n"]);
+        assert_eq!(spans("(f(1) + 2) * 3"), vec!["f(1)"]);
+        assert!(spans("a + b.c").is_empty());
     }
 }
