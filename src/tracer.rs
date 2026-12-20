@@ -723,14 +723,18 @@ impl TolkTracer {
 
         // What TVM hands a message hook comes from the contract context
         // in c7, read the way the program's own primitives read it: the
-        // contract's balance (`myBalance()`), the message's value, and
-        // its sender (`msgSender()`).
+        // contract's balance (`myBalance()`), the message's value, its
+        // sender (`msgSender()`) and its destination, the contract
+        // itself (`myAddress()`).
         let balance = self.read_context_int(ContextParam::Balance)?;
         let msg_value = self.read_context_int(ContextParam::MsgValue)?;
-        let sender = match self.context.read(ContextParam::Sender)?.as_slice() {
-            [workchain, hash] => (*workchain, *hash),
-            other => return Err(eyre!("msgSender(): unexpected TVM stack {other:?}")),
-        };
+        let read_address =
+            |param: ContextParam, name: &str| match self.context.read(param)?.as_slice() {
+                [workchain, hash] => Ok((*workchain, *hash)),
+                other => Err(eyre!("{name}(): unexpected TVM stack {other:?}")),
+            };
+        let sender = read_address(ContextParam::Sender, "msgSender")?;
+        let address = read_address(ContextParam::MyAddress, "myAddress")?;
 
         for name in present.iter() {
             let entry_fn = func_map.get(*name).expect("present-filter");
@@ -743,6 +747,7 @@ impl TolkTracer {
                     msg_value
                 },
                 sender,
+                address,
             };
             // A TON entry hook is the transaction's real entry function,
             // so each invocation opens its own frame directly under the
@@ -3413,11 +3418,45 @@ fn inferred_type_of(value: &Value) -> Option<String> {
 
 /// What TVM hands a message hook, read from the contract context in
 /// c7: the contract's balance, the message's value (0 for an external
-/// message) and the message's sender as (workchain, account id).
+/// message), the message's sender and the contract's own address, its
+/// destination, each address as (workchain, account id).
 struct HookMessage {
     balance: i64,
     value: i64,
     sender: (i64, i64),
+    address: (i64, i64),
+}
+
+/// The 4 flag bits that open an internal message's header
+/// (`int_msg_info$0 ihr_disabled:Bool bounce:Bool bounced:Bool`): IHR
+/// disabled and bounceable, as a wallet sends a message to a contract,
+/// and not itself a bounce.
+const INTERNAL_MESSAGE_FLAGS: i64 = 0b0110;
+
+/// The message cell TVM hands a hook, as far as the recorder models it:
+/// the header's flags (`INTERNAL_MESSAGE_FLAGS`), source address (the
+/// sender), destination address (the contract) and value, in that
+/// order, so the usual parse — `loadUint(4)` for the flags, then
+/// `loadAddress()` for the sender — reads them back.  The fees and
+/// timestamps that follow in a real header are not modelled (a load
+/// past the value reads 0), nor is an external message's own header:
+/// it gets the same one, with no value.
+fn message_cell(message: &HookMessage) -> CellData {
+    CellData {
+        items: vec![
+            CellItem::Int(INTERNAL_MESSAGE_FLAGS),
+            CellItem::Address {
+                workchain: message.sender.0,
+                hash: message.sender.1,
+            },
+            CellItem::Address {
+                workchain: message.address.0,
+                hash: message.address.1,
+            },
+            CellItem::Coins(message.value),
+        ],
+        refs: Vec::new(),
+    }
 }
 
 /// The actuals of a message hook.  TVM calls `onInternalMessage` /
@@ -3429,8 +3468,8 @@ struct HookMessage {
 ///
 ///   * the balance and the value as `coin` (an `int` formal takes them
 ///     as an `int`);
-///   * the full message as a cell holding the sender's address, which
-///     `msgFull.beginParse().loadAddress()` reads back;
+///   * the full message as a cell holding its header (see
+///     `message_cell`);
 ///   * the body as a slice whose first item is `msg_op_code` when the
 ///     multi-message dispatcher threads one (see `evaluate_program`),
 ///     so `msgBody.loadInt(32)` routes each message to its own branch,
@@ -3452,13 +3491,7 @@ fn synthesize_entry_args(
             let slot_value = match (idx + 4).checked_sub(count) {
                 Some(0) => Some(Value::Coin(message.balance)),
                 Some(1) => Some(Value::Coin(message.value)),
-                Some(2) => Some(Value::Cell(CellData {
-                    items: vec![CellItem::Address {
-                        workchain: message.sender.0,
-                        hash: message.sender.1,
-                    }],
-                    refs: Vec::new(),
-                })),
+                Some(2) => Some(Value::Cell(message_cell(message))),
                 Some(3) => Some(Value::Slice {
                     data: CellData {
                         items: msg_op_code.map(CellItem::Int).into_iter().collect(),
@@ -4674,7 +4707,8 @@ fun main(): int {
 
     /// A message hook's formals take TVM's stack slots from the top:
     /// four formals take the balance, the value, the message cell
-    /// (holding the sender) and the body; fewer take the top ones; an
+    /// (its header: flags, sender, destination, value) and the body;
+    /// fewer take the top ones; an
     /// `int` declared in a slot that holds no amount, and a formal below
     /// the four slots, take their type's zero.
     #[test]
@@ -4683,6 +4717,7 @@ fun main(): int {
             balance: 2_000,
             value: 500,
             sender: (0, 0xCAFE),
+            address: (-1, 0xBEEF),
         };
         let formals = |types: &[&str]| -> Vec<(String, String)> {
             types
@@ -4697,10 +4732,18 @@ fun main(): int {
         let sender_cell = format!(
             "{:?}",
             Value::Cell(CellData {
-                items: vec![CellItem::Address {
-                    workchain: 0,
-                    hash: 0xCAFE,
-                }],
+                items: vec![
+                    CellItem::Int(0b0110),
+                    CellItem::Address {
+                        workchain: 0,
+                        hash: 0xCAFE,
+                    },
+                    CellItem::Address {
+                        workchain: -1,
+                        hash: 0xBEEF,
+                    },
+                    CellItem::Coins(500),
+                ],
                 refs: Vec::new(),
             })
         );

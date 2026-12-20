@@ -18,14 +18,14 @@
 //   * a `coin` local stays a `coin` when it is assigned again, and a
 //     `coin` returned by a function declared `: int` is an `int`.
 //
-// The handler's body seeds the message slice with a single int
-// payload (the sender address hash) and then reads it back via
-// `slice.loadAddress()`; the binding's `: address` annotation drives
-// the recorder's int-to-Address lift so the resulting trace carries
-// a real Struct value (workchain=0, hash=51966).
+// The handler parses the message cell TVM hands it the usual way:
+// the header's 4 flag bits with `loadUint(4)`, then the source
+// address with `loadAddress()`, so the trace carries the sender as a
+// real Struct value (workchain=0, hash=51966).
 
 fun handle_message(myBalance: coin, msgValue: coin, msgFull: cell, msgBody: slice): int {
     var sender_slice: slice = msgFull.beginParse();
+    var flags: int = sender_slice.loadUint(4);
     var sender: address = sender_slice.loadAddress();
     var combined: int = myBalance + msgValue;
     var budget: coin = msgValue;

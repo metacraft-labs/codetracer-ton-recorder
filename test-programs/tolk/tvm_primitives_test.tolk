@@ -16,9 +16,11 @@
 // Fixture shape: the message handler reads each primitive into a
 // local.  The arguments TVM hands the handler come from the same
 // context: `balance` is what `myBalance()` reads, `msgValue` is the
-// message's value, and `msgFull` carries the sender `msgSender()`
-// reads.  The handler returns a deterministic int summary so the
-// trace pins both the binding shape AND the call-exit value.
+// message's value, and `msgFull` is the message itself, whose header
+// the handler parses the usual way — its 4 flag bits, then the source
+// address, the sender `msgSender()` reads.  The handler returns a
+// deterministic int summary so the trace pins both the binding shape
+// AND the call-exit value.
 //
 // The recorder's default context is:
 //   * now()       → 1_700_000_000
@@ -34,7 +36,9 @@ fun onInternalMessage(balance: coin, msgValue: coin, msgFull: cell, msgBody: sli
     val bal = myBalance();
     val sender = msgSender();
     val here = myAddress();
-    var from: address = msgFull.beginParse().loadAddress();
+    var cs: slice = msgFull.beginParse();
+    val flags = cs.loadUint(4);
+    var from: address = cs.loadAddress();
     var summary: int = ts + bal;
     return summary;
 }
