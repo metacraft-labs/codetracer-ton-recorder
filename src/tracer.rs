@@ -1657,6 +1657,7 @@ impl TolkTracer {
                 // Emit Step event.
                 self.step(source_path, *line);
 
+                let before = env.clone();
                 if let Some(raw_val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
                     // Type-driven lift: when the LHS declares a Tolk
                     // domain type (`coin`, `address`) and the
@@ -1701,12 +1702,14 @@ impl TolkTracer {
                     env.insert(name.clone(), val);
                     TraceWriter::register_variable_with_full_value(&mut *self.writer, name, value);
                 }
+                self.record_changed_locals(&before, env, Some(name));
                 Ok(BlockExit::Fallthrough)
             }
             Statement::Assign { name, expr, line } => {
                 // Emit Step event for the assignment line.
                 self.step(source_path, *line);
 
+                let before = env.clone();
                 if let Some(raw_val) = self.eval_expr_to_value(expr, env, source_path, func_map)? {
                     // The local keeps the type it was declared with
                     // (`x = 5` on an `int?` local is an `int?`).
@@ -1723,6 +1726,7 @@ impl TolkTracer {
                     env.insert(name.clone(), val);
                     TraceWriter::register_variable_with_full_value(&mut *self.writer, name, value);
                 }
+                self.record_changed_locals(&before, env, Some(name));
                 Ok(BlockExit::Fallthrough)
             }
             Statement::Return { expr, line } => {
@@ -1833,30 +1837,12 @@ impl TolkTracer {
                 // returned value is intentionally discarded.
                 self.step(source_path, *line);
                 // A method call on a local or a field of one
-                // (`items.push(10);`, `bag.items.push(10);`) can update
+                // (`items.push(10);`, `bag.items.push(10);`) updates
                 // that local in place; its new value is recorded at this
                 // statement's step.
-                let receiver = parse_method_call(expr)
-                    .and_then(|(lhs, _, _)| place_root(lhs))
-                    .map(str::to_string);
-                let before = receiver.as_ref().and_then(|name| env.get(name)).cloned();
+                let before = env.clone();
                 let _ = self.eval_expr_to_value(expr, env, source_path, func_map)?;
-                if let Some(name) = receiver {
-                    if let Some(after) = env.get(&name).filter(|v| before.as_ref() != Some(*v)) {
-                        let after = after.clone();
-                        let declared: Option<String> = self
-                            .declared_types
-                            .last()
-                            .and_then(|frame| frame.get(&name))
-                            .cloned();
-                        let value = self.binding_record(declared.as_deref(), &after);
-                        TraceWriter::register_variable_with_full_value(
-                            &mut *self.writer,
-                            &name,
-                            value,
-                        );
-                    }
-                }
+                self.record_changed_locals(&before, env, None);
                 Ok(BlockExit::Fallthrough)
             }
             Statement::GatedThrow {
@@ -1950,6 +1936,40 @@ impl TolkTracer {
                 self.pending_arm_bindings.clear();
                 exit
             }
+        }
+    }
+
+    /// Record, at the current step, each local other than `bound` (the
+    /// one the statement binds, which it records itself) whose value
+    /// evaluating the statement changed in place — a slice a `load*`
+    /// advanced, a tuple a `push` grew, a struct whose field one of them
+    /// updated — so the trace shows the new value rather than a stale
+    /// one.  `before` is the env as it was before the evaluation; the
+    /// locals are recorded in name order.  A binding, an assignment and
+    /// an expression statement do this; a condition or a `return` does
+    /// not.
+    fn record_changed_locals(
+        &mut self,
+        before: &HashMap<String, Value>,
+        env: &HashMap<String, Value>,
+        bound: Option<&str>,
+    ) {
+        let mut changed: Vec<&String> = env
+            .iter()
+            .filter(|(name, value)| {
+                Some(name.as_str()) != bound && before.get(name.as_str()) != Some(*value)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        changed.sort();
+        for name in changed {
+            let declared: Option<String> = self
+                .declared_types
+                .last()
+                .and_then(|frame| frame.get(name))
+                .cloned();
+            let value = self.binding_record(declared.as_deref(), &env[name]);
+            TraceWriter::register_variable_with_full_value(&mut *self.writer, name, value);
         }
     }
 

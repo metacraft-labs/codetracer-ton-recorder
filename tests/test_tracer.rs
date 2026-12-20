@@ -1235,19 +1235,23 @@ fn test_cell_ops_test_via_ct_print_full() {
             ("encoded_marker".into(), "Int".into()),
             // back in compute: encoded.
             ("encoded".into(), "Int".into()),
-            // decode_payload(): c, s, loaded, decoded_marker.
+            // decode_payload(): c, s, loaded (and `s` again, its
+            // cursor past the load), decoded_marker.
             ("c".into(), "Raw".into()),
             ("s".into(), "Raw".into()),
             ("loaded".into(), "Int".into()),
+            ("s".into(), "Raw".into()),
             ("decoded_marker".into(), "Int".into()),
             // back in compute: decoded.
             ("decoded".into(), "Int".into()),
-            // storage_roundtrip(): b, c, got, s, loaded, roundtrip_marker.
+            // storage_roundtrip(): b, c, got, s, loaded (and `s`
+            // again, its cursor past the load), roundtrip_marker.
             ("b".into(), "Raw".into()),
             ("c".into(), "Raw".into()),
             ("got".into(), "Raw".into()),
             ("s".into(), "Raw".into()),
             ("loaded".into(), "Int".into()),
+            ("s".into(), "Raw".into()),
             ("roundtrip_marker".into(), "Int".into()),
             // back in compute: rt + combined.
             ("rt".into(), "Int".into()),
@@ -1651,11 +1655,15 @@ fn test_persistent_storage_test_via_ct_print_full() {
             ("seed".into(), "Struct".into()),
             // save_data(seed): formal `s`.
             ("s".into(), "Struct".into()),
-            // load_data(): data slice, then the three fields.
+            // load_data(): data slice, then the three fields, each
+            // load recording `ds` again with its cursor past the item.
             ("ds".into(), "Raw".into()),
             ("owner".into(), "Struct".into()),
+            ("ds".into(), "Raw".into()),
             ("balance".into(), "Int".into()),
+            ("ds".into(), "Raw".into()),
             ("counter".into(), "Int".into()),
+            ("ds".into(), "Raw".into()),
             // bump_counter(): the loaded Storage, the bumped counter
             // and the updated Storage.
             ("st".into(), "Struct".into()),
@@ -1935,7 +1943,9 @@ fn test_persistent_storage_builtins_test_via_ct_print_full() {
         ("raw", "TolkCell Cell([7, 42])"),
         ("s", "TolkSlice Slice([7, 42]) @0/r0"),
         ("counter", "int 7"),
+        ("s", "TolkSlice Slice([7, 42]) @1/r0"),
         ("owner", "int 42"),
+        ("s", "TolkSlice Slice([7, 42]) @2/r0"),
         ("st", "Storage [7, 42]"),
         // bump_counter(): the loaded Storage and the bumped one.
         ("st", "Storage [7, 42]"),
@@ -2448,15 +2458,22 @@ fn test_builder_refs_test_via_ct_print_full() {
             // compute(): packed = pack_outer() result.
             ("packed".into(), "Raw".into()),
             // unpack(c): c (param), s, marker, sub_s, present, absent,
-            // owner, inner_val, combined.
+            // owner, inner_val, combined; each load records the slice
+            // it read from again, its cursor past what it read.
             ("c".into(), "Raw".into()),
             ("s".into(), "Raw".into()),
             ("marker".into(), "Int".into()),
+            ("s".into(), "Raw".into()),
             ("sub_s".into(), "Raw".into()),
+            ("s".into(), "Raw".into()),
             ("present".into(), "Variant".into()),
+            ("s".into(), "Raw".into()),
             ("absent".into(), "Variant".into()),
+            ("s".into(), "Raw".into()),
             ("owner".into(), "Struct".into()),
+            ("s".into(), "Raw".into()),
             ("inner_val".into(), "Int".into()),
+            ("sub_s".into(), "Raw".into()),
             ("combined".into(), "Int".into()),
             // compute(): decoded = unpack(packed) result.
             ("decoded".into(), "Int".into()),
@@ -4536,10 +4553,14 @@ fn test_address_coins_test_via_ct_print_full() {
             // sender_slice: msgFull.beginParse() -> Slice over the
             // message header, cursor at its start.
             ("sender_slice".into(), "Raw".into()),
-            // flags: the header's 4 flag bits, `loadUint(4)`.
+            // flags: the header's 4 flag bits, `loadUint(4)`; the
+            // load records sender_slice again, past the flags.
             ("flags".into(), "Int".into()),
-            // sender: loadAddress() lifted to address (Struct{wc,hash}).
+            ("sender_slice".into(), "Raw".into()),
+            // sender: loadAddress() lifted to address (Struct{wc,hash}),
+            // and sender_slice past the address.
             ("sender".into(), "Struct".into()),
+            ("sender_slice".into(), "Raw".into()),
             // combined: myBalance + msgValue (coin + coin -> Int).
             ("combined".into(), "Int".into()),
             // budget: a coin, then assigned 250 (still a coin).
@@ -4572,9 +4593,8 @@ fn test_address_coins_test_via_ct_print_full() {
 
     // ----- Pin the sender_slice Raw payload ------------------------------
     // After beginParse the slice carries the message header at cursor
-    // position 0.  The loads advance the cursor — but the binding step
-    // records the slice BEFORE them, so it must read
-    // `Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @0/r0`.
+    // position 0; each load's step records it again with the cursor
+    // past the item it read: @1 after the flags, @2 after the sender.
     let sender_slice_raw: Vec<String> = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -4584,7 +4604,12 @@ fn test_address_coins_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         sender_slice_raw,
-        vec!["Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @0/r0".to_string()]
+        ["0", "1", "2"]
+            .iter()
+            .map(|pos| format!(
+                "Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @{pos}/r0"
+            ))
+            .collect::<Vec<_>>()
     );
 
     // ----- combined / processed values -----------------------------------
@@ -4735,8 +4760,11 @@ fn test_tvm_primitives_test_via_ct_print_full() {
             ("sender".into(), "Struct".into()),
             ("here".into(), "Struct".into()),
             ("cs".into(), "Raw".into()),
+            // Each load records `cs` again, past what it read.
             ("flags".into(), "Int".into()),
+            ("cs".into(), "Raw".into()),
             ("from".into(), "Struct".into()),
+            ("cs".into(), "Raw".into()),
             ("summary".into(), "Int".into()),
         ],
     );
@@ -4793,6 +4821,14 @@ fn test_tvm_primitives_test_via_ct_print_full() {
             (
                 "cs".into(),
                 "Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @0/r0".into()
+            ),
+            (
+                "cs".into(),
+                "Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @1/r0".into()
+            ),
+            (
+                "cs".into(),
+                "Slice([6, addr(0, 51966), addr(0, 48879), coins(1000000000)]) @2/r0".into()
             ),
         ],
     );
@@ -6518,19 +6554,31 @@ fn test_builder_refs_test_cell_slice_payloads() {
         "unpack(c) actual"
     );
 
-    // The loaders read back what was stored, by kind.
+    // The loaders read back what was stored, by kind.  Each load
+    // records its slice again with the cursor past what it read: an
+    // item (`@items/rrefs`) for loadInt / loadAddress, a ref for
+    // loadRef / loadMaybeRef.
+    let s_at = |cursor: &str| {
+        raw(
+            "TolkSlice",
+            &format!("Slice([200, addr(0, 48879)]) {refs} @{cursor}"),
+        )
+    };
     assert_eq!(
         bound("s"),
-        vec![raw(
-            "TolkSlice",
-            &format!("Slice([200, addr(0, 48879)]) {refs} @0/r0")
-        )],
-        "c.beginParse()"
+        ["0/r0", "1/r0", "1/r1", "1/r2", "1/r3", "2/r3"]
+            .into_iter()
+            .map(s_at)
+            .collect::<Vec<_>>(),
+        "c.beginParse(), then after each load"
     );
     assert_eq!(
         bound("sub_s"),
-        vec![raw("TolkSlice", "Slice([101]) @0/r0")],
-        "s.loadRef().beginParse()"
+        vec![
+            raw("TolkSlice", "Slice([101]) @0/r0"),
+            raw("TolkSlice", "Slice([101]) @1/r0"),
+        ],
+        "s.loadRef().beginParse(), then after its loadInt"
     );
     let maybe_cell = |discriminator: &str, contents: serde_json::Value| {
         serde_json::json!({
@@ -7086,9 +7134,10 @@ fun main(): int {
 
 /// A mutating method reached through a field (`bag.items.push(1);`,
 /// `bag.reader.loadInt(8)`) updates that field of the local in place, as
-/// Tolk's `mutate self` does on an lvalue: the push statement records
+/// Tolk's `mutate self` does on an lvalue: each push statement records
 /// the whole `bag` with its grown `items`, `bag.count()` sees all three
-/// items, and the second load reads the second item.
+/// items, the second load reads the second item, and each load's step
+/// records `bag` with its `reader` past the item it read.
 #[test]
 fn test_a_mutating_method_updates_a_field_in_place() {
     const SOURCE: &str = "struct Bag {
@@ -7123,7 +7172,7 @@ fun main(): int {
     ) else {
         return;
     };
-    let items_of = |bag: &serde_json::Value| -> Vec<i64> {
+    let fields_of = |bag: &serde_json::Value| -> (Vec<i64>, String) {
         assert_eq!(bag["kind"], "Struct", "bag: {bag}");
         let items = &bag["field_values"][0];
         assert_eq!(
@@ -7131,13 +7180,26 @@ fun main(): int {
             (&serde_json::json!("Sequence"), &serde_json::json!("tuple")),
             "bag.items: {items}"
         );
-        int_payloads(items["elements"].as_array().expect("elements"))
+        let reader = &bag["field_values"][1];
+        assert_eq!(reader["type"], "TolkSlice", "bag.reader: {reader}");
+        (
+            int_payloads(items["elements"].as_array().expect("elements")),
+            reader["r"].as_str().expect("Raw.r").to_string(),
+        )
     };
-    let bags: Vec<Vec<i64>> = values_of(&doc, "bag").iter().map(items_of).collect();
+    let bags: Vec<(Vec<i64>, String)> = values_of(&doc, "bag").iter().map(fields_of).collect();
+    let at = |items: &[i64], pos: usize| (items.to_vec(), format!("Slice([5, 6]) @{pos}/r0"));
     assert_eq!(
         bags,
-        vec![vec![], vec![1], vec![1, 2], vec![1, 2, 3]],
-        "`bag.items` when bound, then after each push"
+        vec![
+            at(&[], 0),
+            at(&[1], 0),
+            at(&[1, 2], 0),
+            at(&[1, 2, 3], 0),
+            at(&[1, 2, 3], 1),
+            at(&[1, 2, 3], 2),
+        ],
+        "`bag` when bound, after each push, then after each load"
     );
     assert_eq!(int_payloads(&values_of(&doc, "n")), vec![3], "n");
     assert_eq!(int_payloads(&values_of(&doc, "a")), vec![5], "a");
