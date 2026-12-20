@@ -1327,6 +1327,19 @@ impl TolkTracer {
             }
         }
 
+        // Calls written inside arithmetic or a comparison
+        // (`t.size() + 1`, `twice(3) + twice(4)`, `cs.loadInt(8) * 10 +
+        // cs.loadInt(8)`) run first, left to right as TVM runs them,
+        // each through the resolver like a call written alone; the
+        // integer each returns takes its place.  A call that yields no
+        // integer leaves the whole expression without a value.
+        let Some(substituted) =
+            self.substitute_nested_calls(expr_str, env, source_path, func_map)?
+        else {
+            return Ok(None);
+        };
+        let expr_str: &str = &substituted;
+
         // Build the int-only sub-env that `tvm_eval_expr_checked`
         // expects, projecting structured `Value`s through `as_i64`
         // (which returns `None` for non-`Int` shapes — they're
@@ -1355,6 +1368,47 @@ impl TolkTracer {
                 Ok(None)
             }
         }
+    }
+
+    /// `expr` with each call written inside it (see `nested_call_spans`)
+    /// replaced by the integer it returns, the calls run left to right.
+    /// `expr` comes back unchanged when it makes no such call, or is
+    /// itself one call (which the resolver has already tried).  `None`
+    /// when a call yields no integer: no value, or one of another kind.
+    fn substitute_nested_calls(
+        &mut self,
+        expr: &str,
+        env: &mut HashMap<String, Value>,
+        source_path: &Path,
+        func_map: &HashMap<String, &FunctionDef>,
+    ) -> Result<Option<String>> {
+        let spans = nested_call_spans(expr);
+        if spans
+            .iter()
+            .any(|span| expr[span.clone()].trim() == expr.trim())
+        {
+            return Ok(Some(expr.to_string()));
+        }
+        let mut out = String::with_capacity(expr.len());
+        let mut done = 0;
+        for span in spans {
+            let call = &expr[span.clone()];
+            let Some(n) = self
+                .eval_expr_to_value(call, env, source_path, func_map)?
+                .and_then(|value| value.as_i64())
+            else {
+                return Ok(None);
+            };
+            out.push_str(&expr[done..span.start]);
+            if n < 0 {
+                out.push_str(&format!("({n})"));
+            } else {
+                out.push_str(&n.to_string());
+            }
+            done = span.end;
+        }
+        out.push_str(&expr[done..]);
+        Ok(Some(out))
     }
 
     /// Evaluate a Tolk expression to a `Value`, supporting both
@@ -1486,7 +1540,9 @@ impl TolkTracer {
         // `<lhs>` resolves to a `Value::Struct` or `Value::Tuple`
         // and `<field>` is either a field name (Struct) or numeric
         // index (Tuple).
-        if let Some((lhs, field)) = split_top_level_dot(expr) {
+        if let Some((lhs, field)) =
+            split_top_level_dot(expr).filter(|(lhs, _)| is_postfix_chain(lhs))
+        {
             if let Some(base) = self.eval_expr_to_value(lhs, env, source_path, func_map)? {
                 match (&base, field) {
                     (Value::Struct { fields, .. }, fname) => {
@@ -3936,7 +3992,9 @@ fn parse_method_call(expr: &str) -> Option<(&str, &str, Vec<String>)> {
         return None;
     }
     let lhs = expr[..dot_abs].trim();
-    if lhs.is_empty() {
+    // `cs.loadInt(8) * 10 + cs.loadInt(8)` ends in a method call but is
+    // a sum, not a call on `cs.loadInt(8) * 10 + cs`.
+    if lhs.is_empty() || !is_postfix_chain(lhs) {
         return None;
     }
     let inner = &expr[open + 1..expr.len() - 1];
@@ -4106,6 +4164,137 @@ fn split_top_level_equality(expr: &str) -> Option<(&str, bool, &str)> {
         }
     }
     None
+}
+
+/// The calls written inside a larger expression, as byte ranges in
+/// source order.  Each range is one postfix chain — an identifier
+/// followed by any `<T>` type arguments, `(args)` calls and `.name`
+/// segments — that makes at least one call: `t.size()`, `twice(3)`,
+/// `bag.items.size()`, `t.get<int>(0)`, `make().x`.  A call's arguments
+/// belong to its range, so a call inside them is not listed apart.
+fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = expr.as_bytes();
+    let ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            // A string literal: resume after its closing quote.
+            i = expr[i + 1..]
+                .find('"')
+                .map_or(bytes.len(), |quote| i + quote + 2);
+            continue;
+        }
+        let starts_word = (b.is_ascii_alphabetic() || b == b'_')
+            && (i == 0 || !(ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut calls = false;
+        loop {
+            while end < bytes.len() && ident_byte(bytes[end]) {
+                end += 1;
+            }
+            if let Some(close) = generic_args_end(bytes, end) {
+                end = close + 1;
+            }
+            while let Some(close) = (bytes.get(end) == Some(&b'('))
+                .then(|| matching_paren(bytes, end))
+                .flatten()
+            {
+                end = close + 1;
+                calls = true;
+            }
+            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(|&b| ident_byte(b)) {
+                end += 1;
+                continue;
+            }
+            break;
+        }
+        if calls {
+            spans.push(start..end);
+        }
+        i = end;
+    }
+    spans
+}
+
+/// The index of the `)` that closes the `(` at `open`.
+fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the type arguments opening at `open` (`<int>` in
+/// `t.get<int>(0)`) end: the index of their closing `>`, when `open`
+/// holds a `<` whose matching `>` is followed straight by a call's `(`.
+/// A `<` that compares (`a < b`) has no such `>`.
+fn generic_args_end(bytes: &[u8], open: usize) -> Option<usize> {
+    if bytes.get(open) != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (k, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (bytes.get(k + 1) == Some(&b'(')).then_some(k);
+                }
+            }
+            b if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'?' | b',' | b' ' | b'(' | b')') => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `s` is a single postfix expression — an identifier, literal
+/// or bracketed group followed by `.name`, `<T>` and `(args)` segments
+/// (`beginCell().storeInt(1, 8)`, `bag.items`, `t.get<int>(0)`) —
+/// rather than operands joined by an operator (`cs.loadInt(8) * 10 +
+/// cs`).
+fn is_postfix_chain(s: &str) -> bool {
+    let bytes = s.trim().as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'"' => match bytes[i + 1..].iter().position(|&b| b == b'"') {
+                Some(quote) => i += quote + 1,
+                None => return false,
+            },
+            _ if depth > 0 => {}
+            b'<' => match generic_args_end(bytes, i) {
+                Some(close) => i = close,
+                None => return false,
+            },
+            b if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b' ') => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Find a top-level `.` separator between a left-hand expression and a

@@ -7106,6 +7106,86 @@ fun main(): int {
     assert_eq!(int_returns(&doc, "compute"), vec![356], "compute returns");
 }
 
+/// Calls written inside arithmetic or a condition run like calls
+/// written alone, left to right: a tuple read or size plus a constant, a
+/// sum of two function calls (each its own frame), two loads from one
+/// slice in one expression, and a size in an `if`.  A read past the
+/// tuple's end inside arithmetic raises the same range-check error as
+/// one written alone, and its binding is not recorded.
+#[test]
+fn test_calls_inside_arithmetic_are_evaluated() {
+    const SOURCE: &str = "fun twice(x: int): int {
+    return x * 2;
+}
+
+fun compute(): int {
+    var t: tuple = createEmptyTuple();
+    t.push(4);
+    t.push(5);
+    var first_plus: int = t.get<int>(0) + 1;
+    var size_plus: int = t.size() + 10;
+    var called: int = twice(3) + twice(4);
+    var cs: slice = beginCell().storeInt(7, 8).storeInt(9, 8).endCell().beginParse();
+    var loaded: int = cs.loadInt(8) * 10 + cs.loadInt(8);
+    var past: int = t.get<int>(5) + 1;
+    if (t.size() > 1) {
+        loaded = loaded + 100;
+    }
+    return first_plus + size_plus + called + loaded;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, source_path, _dir)) = record_inline(
+        "test_calls_inside_arithmetic_are_evaluated",
+        "nested_calls.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    for (name, expected) in [
+        ("first_plus", vec![5]),
+        ("size_plus", vec![12]),
+        ("called", vec![14]),
+        ("loaded", vec![79, 179]),
+        ("past", vec![]),
+    ] {
+        assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
+    }
+    assert_eq!(int_returns(&doc, "twice"), vec![6, 8], "twice returns");
+    assert_eq!(int_returns(&doc, "compute"), vec![210], "compute returns");
+
+    let steps = events_of_kind(&doc, "step");
+    let io: Vec<(&str, &str, &str, i64)> = events_of_kind(&doc, "io")
+        .into_iter()
+        .map(|e| {
+            let step_id = e["step_id"].as_i64().expect("step_id");
+            let step = steps
+                .iter()
+                .find(|s| s["step_index"].as_i64() == Some(step_id))
+                .unwrap_or_else(|| panic!("no step {step_id} for {e}"));
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+                step["line"].as_i64().expect("line"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![(
+            "Error",
+            "tvm_exception",
+            "t.get<int>(5): index 5 is past the end of a tuple of length 2 \
+             (range check error, exit code 5)",
+            line_of(&source_path, "var past: int"),
+        )],
+    );
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================
