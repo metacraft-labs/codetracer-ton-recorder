@@ -7613,7 +7613,9 @@ fun main(): int {
 /// or `null` and a nullable's type (`int =>`).  So a load in an arm not
 /// taken leaves the slice where it was for `first`, only the chosen
 /// arm's `side` call runs, and a match inside arithmetic or written over
-/// several lines (with a trailing comma) runs one arm too.
+/// several lines (with a trailing comma) runs one arm too.  A payload
+/// pattern (`Err(e) =>`) names the variant's first field inside its arm
+/// only, as in a `match` statement.
 #[test]
 fn test_match_expressions_run_one_arm() {
     const SOURCE: &str = "struct Ok {
@@ -7643,9 +7645,11 @@ fun compute(): int {
     };
     var o: Outcome = Err { code: 3 };
     var z: int = match (o) { Ok => side(100), Err => side(110) };
+    var c: int = match (o) { Ok(val) => val + side(130), Err(e) => e + 1 };
+    var c2: int = match (o) { Err(e) => e * 10, else => -1 };
     var hit: int? = null;
     var n: int = match (hit) { int => side(120), null => 1 };
-    return v + first + w + x + y + z + n;
+    return v + first + w + x + y + z + n + c + c2;
 }
 
 fun main(): int {
@@ -7667,6 +7671,8 @@ fun main(): int {
         ("y", vec![160]),
         ("z", vec![220]),
         ("n", vec![1]),
+        ("c", vec![4]),
+        ("c2", vec![30]),
     ] {
         assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
     }
@@ -7674,6 +7680,10 @@ fun main(): int {
         int_returns(&doc, "side"),
         vec![80, 140, 160, 220],
         "one side call per match: side(40), side(70), side(80), side(110)"
+    );
+    assert!(
+        values_of(&doc, "e").is_empty(),
+        "`Err(e)` binds `e` inside its arm only"
     );
     let cursors: Vec<serde_json::Value> = values_of(&doc, "cs")
         .iter()
@@ -7687,7 +7697,7 @@ fun main(): int {
         ],
         "cs when bound, then after `first`'s load only"
     );
-    assert_eq!(int_returns(&doc, "compute"), vec![607], "compute returns");
+    assert_eq!(int_returns(&doc, "compute"), vec![641], "compute returns");
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 

@@ -1468,8 +1468,10 @@ impl TolkTracer {
     /// whose pattern fits it, so a call or a load in any other arm never
     /// runs.  A pattern is `else`, `null`, a type (a struct's, or the
     /// `T` of a `T?` that holds a value) or a value compared with an
-    /// integer scrutinee.  `None` when no arm fits, or when a pattern
-    /// cannot be decided; then no arm runs.
+    /// integer scrutinee.  A struct's pattern may bind its first field,
+    /// as a `match` statement's does (`Active(n) => n`); the name holds
+    /// it while the arm's value is evaluated, and no longer.  `None` when
+    /// no arm fits, or when a pattern cannot be decided; then no arm runs.
     fn eval_match_expression(
         &mut self,
         scrutinee: &str,
@@ -1481,7 +1483,22 @@ impl TolkTracer {
         let Some(subject) = self.eval_expr_to_value(scrutinee, env, source_path, func_map)? else {
             return Ok(None);
         };
+        let payload = match &subject {
+            Value::Nullable {
+                value: Some(held), ..
+            } => held.as_ref(),
+            subject => subject,
+        };
+        let payload = match payload {
+            Value::Struct { fields, .. } => fields.first().map(|(_, field)| field.clone()),
+            _ => None,
+        };
         for &(pattern, value) in arms {
+            let (pattern, binder) = if payload.is_some() {
+                split_payload_pattern(pattern)
+            } else {
+                (pattern, None)
+            };
             let fits = match (pattern, &subject) {
                 ("else", _) => Some(true),
                 ("null", subject) => Some(matches!(
@@ -1513,7 +1530,18 @@ impl TolkTracer {
                 }
             };
             match fits {
-                Some(true) => return self.eval_expr_to_value(value, env, source_path, func_map),
+                Some(true) => {
+                    let Some((binder, field)) = binder.zip(payload.clone()) else {
+                        return self.eval_expr_to_value(value, env, source_path, func_map);
+                    };
+                    let shadowed = env.insert(binder.to_string(), field);
+                    let result = self.eval_expr_to_value(value, env, source_path, func_map);
+                    match shadowed {
+                        Some(previous) => env.insert(binder.to_string(), previous),
+                        None => env.remove(binder),
+                    };
+                    return result;
+                }
                 Some(false) => {}
                 None => return Ok(None),
             }
@@ -4575,6 +4603,24 @@ fn parse_match_expression(expr: &str) -> Option<(&str, Vec<(&str, &str)>)> {
     (!scrutinee.is_empty() && !arms.is_empty()).then_some((scrutinee, arms))
 }
 
+/// A struct pattern of a `match` arm and the name it binds the struct's
+/// first field to, for a pattern written `Ctor(name)`; any other pattern
+/// binds nothing.
+fn split_payload_pattern(pattern: &str) -> (&str, Option<&str>) {
+    let Some((ctor, rest)) = pattern.split_once('(') else {
+        return (pattern, None);
+    };
+    let ctor = ctor.trim();
+    match rest.strip_suffix(')').map(str::trim) {
+        Some(binder)
+            if is_simple_identifier(strip_generic_args(ctor)) && is_simple_identifier(binder) =>
+        {
+            (ctor, Some(binder))
+        }
+        _ => (pattern, None),
+    }
+}
+
 /// An operator Tolk evaluates lazily, found at the top level of an
 /// expression: only the operands its result depends on run.
 #[derive(Debug, PartialEq)]
@@ -5505,6 +5551,18 @@ fun main(): int {
             "f(a)",
         ] {
             assert_eq!(parse_match_expression(expr), None, "{expr}");
+        }
+    }
+
+    #[test]
+    fn test_payload_patterns_name_their_binding() {
+        assert_eq!(split_payload_pattern("Err(e)"), ("Err", Some("e")));
+        assert_eq!(
+            split_payload_pattern("Ok<int>( v )"),
+            ("Ok<int>", Some("v"))
+        );
+        for pattern in ["Err", "f(1)", "(1)", "else", "Err(a, b)"] {
+            assert_eq!(split_payload_pattern(pattern), (pattern, None), "{pattern}");
         }
     }
 
