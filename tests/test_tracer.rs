@@ -1986,12 +1986,15 @@ fn test_persistent_storage_builtins_test_via_ct_print_full() {
 /// contracts never declare `main()`, so this fixture covers the
 /// canonical real-world shape end-to-end.
 ///
-/// The recorder synthesises `int(0)` actuals for every `int` formal so
-/// the body executes without needing a representative message payload.
-/// Each hook opens its own frame directly under `<toplevel>`, internal
-/// before external.  Helpers invoked from each hook — including the
-/// `@method_id(110)` get-method `owner()` — go through the regular
-/// call_entry / call_exit pipeline one level deeper.
+/// Each hook declares one `int` formal, so it takes the top of the
+/// stack TVM hands a hook, the message body; an `int` cannot hold that
+/// slice, so the recorder passes `int(0)` and the body still runs
+/// without a representative payload (see the tracer's
+/// `synthesize_entry_args`).  Each hook opens its own frame directly
+/// under `<toplevel>`, internal before external.  Helpers invoked from
+/// each hook — including the `@method_id(110)` get-method `owner()` —
+/// go through the regular call_entry / call_exit pipeline one level
+/// deeper.
 #[test]
 fn test_contract_entrypoints_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
