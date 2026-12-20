@@ -1376,10 +1376,13 @@ impl TolkTracer {
     }
 
     /// `expr` with each call written inside it (see `nested_call_spans`)
-    /// replaced by the integer it returns, the calls run left to right.
-    /// `expr` comes back unchanged when it makes no such call, or is
-    /// itself one call (which the resolver has already tried).  `None`
-    /// when a call yields no integer: no value, or one of another kind.
+    /// replaced by the integer it returns, the calls run left to right
+    /// as TVM runs them.  A bracketed group holding `&&`, `||`, `!` or
+    /// `?:` is one such span, which evaluates lazily (`eval_lazy`), so a
+    /// call it does not reach never runs.  `expr` comes back unchanged
+    /// when it makes no such call, or is itself one call (which the
+    /// resolver has already tried).  `None` when a call yields no
+    /// integer: no value, or one of another kind.
     fn substitute_nested_calls(
         &mut self,
         expr: &str,
@@ -1414,6 +1417,65 @@ impl TolkTracer {
         }
         out.push_str(&expr[done..]);
         Ok(Some(out))
+    }
+
+    /// Evaluate a lazily evaluated operator (see `split_lazy_operator`)
+    /// as Tolk does: the condition or left operand first, then only the
+    /// operand the result depends on, so a call in an operand it does not
+    /// reach never runs.  A truth value is 1 or 0, as a comparison's is.
+    /// An operand with no integer value leaves the result without one,
+    /// and nothing after it runs.
+    fn eval_lazy(
+        &mut self,
+        op: LazyOp<'_>,
+        env: &mut HashMap<String, Value>,
+        source_path: &Path,
+        func_map: &HashMap<String, &FunctionDef>,
+    ) -> Result<Option<Value>> {
+        let truth_value = |holds: bool| Some(Value::Int(i64::from(holds)));
+        Ok(match op {
+            LazyOp::Conditional {
+                cond,
+                then,
+                otherwise,
+            } => match self.eval_truth(cond, env, source_path, func_map)? {
+                Some(true) => self.eval_expr_to_value(then, env, source_path, func_map)?,
+                Some(false) => self.eval_expr_to_value(otherwise, env, source_path, func_map)?,
+                None => None,
+            },
+            LazyOp::Or(lhs, rhs) => match self.eval_truth(lhs, env, source_path, func_map)? {
+                Some(true) => truth_value(true),
+                Some(false) => self
+                    .eval_truth(rhs, env, source_path, func_map)?
+                    .and_then(truth_value),
+                None => None,
+            },
+            LazyOp::And(lhs, rhs) => match self.eval_truth(lhs, env, source_path, func_map)? {
+                Some(false) => truth_value(false),
+                Some(true) => self
+                    .eval_truth(rhs, env, source_path, func_map)?
+                    .and_then(truth_value),
+                None => None,
+            },
+            LazyOp::Not(operand) => self
+                .eval_truth(operand, env, source_path, func_map)?
+                .and_then(|holds| truth_value(!holds)),
+        })
+    }
+
+    /// Whether `expr` holds: its integer value is not zero.  `None` when
+    /// it has no integer value.
+    fn eval_truth(
+        &mut self,
+        expr: &str,
+        env: &mut HashMap<String, Value>,
+        source_path: &Path,
+        func_map: &HashMap<String, &FunctionDef>,
+    ) -> Result<Option<bool>> {
+        Ok(self
+            .eval_expr_to_value(expr, env, source_path, func_map)?
+            .and_then(|value| value.as_i64())
+            .map(|n| n != 0))
     }
 
     /// Evaluate a Tolk expression to a `Value`, supporting both
@@ -1470,6 +1532,12 @@ impl TolkTracer {
         }
         if expr == "null" {
             return Ok(Some(Value::Null));
+        }
+        // `c ? a : b`, `a || b`, `a && b`, `!a`: evaluated lazily, before
+        // anything splits the expression at an operator they bind looser
+        // than (see `eval_lazy`).
+        if let Some(op) = split_lazy_operator(expr) {
+            return self.eval_lazy(op, env, source_path, func_map);
         }
         // `x == null` / `x != null`, either way round: whether a
         // nullable holds a value (TVM's `ISNULL`).  The int-only
@@ -2000,8 +2068,9 @@ impl TolkTracer {
         source_path: &Path,
         func_map: &HashMap<String, &FunctionDef>,
     ) -> Result<bool> {
-        let val = self.eval_expr_to_value(cond, env, source_path, func_map)?;
-        Ok(val.and_then(|v| v.as_i64()).unwrap_or(0) != 0)
+        Ok(self
+            .eval_truth(cond, env, source_path, func_map)?
+            .unwrap_or(false))
     }
 
     /// Recognise and evaluate the small set of TON-specific calls used
@@ -4261,9 +4330,11 @@ fn split_top_level_equality(expr: &str) -> Option<(&str, bool, &str)> {
 /// each postfix chain — an identifier followed by any `<T>` type
 /// arguments, `(args)` calls and `.name` segments — that makes at least
 /// one call (`t.size()`, `twice(3)`, `bag.items.size()`,
-/// `t.get<int>(0)`, `make().x`), and each chain whose head is bracketed
-/// (`(make()).n`, `(bag.items).size()`).  A call's arguments belong to
-/// its range, so a call inside them is not listed apart.
+/// `t.get<int>(0)`, `make().x`); each chain whose head is bracketed
+/// (`(make()).n`, `(bag.items).size()`); and each bracketed group whose
+/// top level holds a lazily evaluated operator (`(a != 0 && f(1) > 0)`),
+/// which runs as a whole.  A call's arguments belong to its range, so a
+/// call inside them is not listed apart.
 fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = expr.as_bytes();
     let mut spans = Vec::new();
@@ -4281,7 +4352,7 @@ fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
             if let Some(close) = matching_paren(bytes, i) {
                 let mut calls = false;
                 let end = postfix_tail(bytes, close + 1, &mut calls);
-                if end > close + 1 {
+                if end > close + 1 || split_lazy_operator(expr[i + 1..close].trim()).is_some() {
                     spans.push(i..end);
                     i = end;
                     continue;
@@ -4335,6 +4406,98 @@ fn postfix_tail(bytes: &[u8], start: usize, calls: &mut bool) -> usize {
         }
         return end;
     }
+}
+
+/// An operator Tolk evaluates lazily, found at the top level of an
+/// expression: only the operands its result depends on run.
+#[derive(Debug, PartialEq)]
+enum LazyOp<'a> {
+    /// `cond ? then : otherwise`
+    Conditional {
+        cond: &'a str,
+        then: &'a str,
+        otherwise: &'a str,
+    },
+    /// `lhs || rhs`
+    Or(&'a str, &'a str),
+    /// `lhs && rhs`
+    And(&'a str, &'a str),
+    /// `!operand`
+    Not(&'a str),
+}
+
+/// The lazily evaluated operator at the top level of `expr`, the
+/// loosest-binding first: a conditional `c ? a : b` (whose `b` may hold
+/// another), else the first `||`, else the first `&&` (both associative,
+/// so splitting at the first keeps the left-to-right order), else a `!`
+/// applied to a whole operand (`!(x == null)`, `!ready`).  Brackets,
+/// string literals and type arguments (`t.get<int?>(0)`) are skipped.
+fn split_lazy_operator(expr: &str) -> Option<LazyOp<'_>> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let (mut question, mut colon, mut or, mut and) = (None, None, None, None);
+    // `?`s opened after the first one and not yet closed by a `:`.
+    let mut open_questions = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i += bytes[i + 1..].iter().position(|&b| b == b'"')? + 1,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth != 0 => {}
+            b'<' => {
+                if let Some(close) = generic_args_end(bytes, i) {
+                    i = close;
+                }
+            }
+            b'?' if question.is_none() => question = Some(i),
+            b'?' if colon.is_none() => open_questions += 1,
+            b':' if question.is_some() && colon.is_none() => {
+                if open_questions == 0 {
+                    colon = Some(i);
+                } else {
+                    open_questions -= 1;
+                }
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                or = or.or(Some(i));
+                i += 1;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                and = and.or(Some(i));
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let (Some(q), Some(c)) = (question, colon) {
+        let (cond, then, otherwise) = (
+            expr[..q].trim(),
+            expr[q + 1..c].trim(),
+            expr[c + 1..].trim(),
+        );
+        return (!cond.is_empty() && !then.is_empty() && !otherwise.is_empty()).then_some(
+            LazyOp::Conditional {
+                cond,
+                then,
+                otherwise,
+            },
+        );
+    }
+    let operands = |pos: usize| {
+        let (lhs, rhs) = (expr[..pos].trim(), expr[pos + 2..].trim());
+        (!lhs.is_empty() && !rhs.is_empty()).then_some((lhs, rhs))
+    };
+    if let Some(pos) = or {
+        return operands(pos).map(|(lhs, rhs)| LazyOp::Or(lhs, rhs));
+    }
+    if let Some(pos) = and {
+        return operands(pos).map(|(lhs, rhs)| LazyOp::And(lhs, rhs));
+    }
+    let operand = expr.strip_prefix('!')?.trim();
+    (!operand.is_empty() && !operand.starts_with('=') && is_postfix_chain(operand))
+        .then_some(LazyOp::Not(operand))
 }
 
 /// `e` for an expression written `(e)`: one bracketed operand, not a
@@ -5057,6 +5220,57 @@ fun main(): int {
     }
 
     #[test]
+    fn test_split_lazy_operator_takes_the_loosest_operator() {
+        use LazyOp::{And, Conditional, Not, Or};
+        let conditional = |cond, then, otherwise| {
+            Some(Conditional {
+                cond,
+                then,
+                otherwise,
+            })
+        };
+        assert_eq!(
+            split_lazy_operator("a > 0 ? f(1) : g(2)"),
+            conditional("a > 0", "f(1)", "g(2)")
+        );
+        // Right-associative: the `else` side holds the next conditional,
+        // and a nested one in the `then` side closes before its own `:`.
+        assert_eq!(
+            split_lazy_operator("a ? b : c ? d : e"),
+            conditional("a", "b", "c ? d : e")
+        );
+        assert_eq!(
+            split_lazy_operator("a ? b ? c : d : e"),
+            conditional("a", "b ? c : d", "e")
+        );
+        assert_eq!(
+            split_lazy_operator("a || b ? c : d"),
+            conditional("a || b", "c", "d")
+        );
+        assert_eq!(
+            split_lazy_operator("a && b || c && d"),
+            Some(Or("a && b", "c && d"))
+        );
+        assert_eq!(split_lazy_operator("a && b && c"), Some(And("a", "b && c")));
+        assert_eq!(
+            split_lazy_operator("!(x == null)"),
+            Some(Not("(x == null)"))
+        );
+        assert_eq!(split_lazy_operator("!ready"), Some(Not("ready")));
+        for expr in [
+            "a != b",
+            "!a == b",
+            "a & b | c",
+            "t.get<int?>(0)",
+            "(a && b) + 1",
+            "\"a && b\"",
+            "x?",
+        ] {
+            assert_eq!(split_lazy_operator(expr), None, "{expr}");
+        }
+    }
+
+    #[test]
     fn test_brackets_around_an_operand_or_a_place() {
         assert_eq!(strip_enclosing_parens("(x == null)"), Some("x == null"));
         assert_eq!(strip_enclosing_parens("((cs))"), Some("(cs)"));
@@ -5072,7 +5286,7 @@ fun main(): int {
     }
 
     #[test]
-    fn test_nested_call_spans_cover_calls_and_bracketed_heads() {
+    fn test_nested_call_spans_cover_calls_bracketed_heads_and_lazy_groups() {
         let spans = |expr: &str| -> Vec<String> {
             nested_call_spans(expr)
                 .into_iter()
@@ -5084,6 +5298,10 @@ fun main(): int {
             vec!["t.get<int>(0)", "twice(3)"]
         );
         assert_eq!(spans("(make()).n + 1"), vec!["(make()).n"]);
+        assert_eq!(
+            spans("(a != 0 && f(1) > 0) + 1"),
+            vec!["(a != 0 && f(1) > 0)"]
+        );
         assert_eq!(spans("(f(1) + 2) * 3"), vec!["f(1)"]);
         assert!(spans("a + b.c").is_empty());
     }

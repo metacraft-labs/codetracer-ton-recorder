@@ -7448,6 +7448,96 @@ fun main(): int {
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
+/// `&&`, `||`, `!` and `c ? a : b` run lazily, as Tolk runs them: the
+/// left operand or the condition first, then only the operand the result
+/// depends on.  So a guarded read of an empty tuple raises no range-check
+/// error, a call or a load behind a false `&&` or a true `||` never runs
+/// (no `side(4)` or `side(5)` frame, the slice keeps its first item for
+/// `first`), and a conditional calls one side.  Null checks combine like
+/// any other condition, and a bracketed `&&` inside arithmetic is lazy
+/// too.  A truth value is 1 or 0, as a comparison's is.
+#[test]
+fn test_logical_operators_evaluate_lazily() {
+    const SOURCE: &str = "fun side(x: int): int {
+    return x * 2;
+}
+
+fun bonus_for(level: int): int? {
+    if (level > 1) {
+        return 30;
+    }
+    return null;
+}
+
+fun compute(): int {
+    var a: int = 0;
+    var t: tuple = createEmptyTuple();
+    var cs: slice = beginCell().storeInt(5, 8).storeInt(7, 8).endCell().beginParse();
+    var taken: int = 0;
+    if (t.size() > 0 && t.get<int>(0) == 5) {
+        taken = taken + 1;
+    }
+    if (a != 0 && side(4) > 0) {
+        taken = taken + 2;
+    }
+    if (a == 0 || side(5) > 0) {
+        taken = taken + 4;
+    }
+    if (a != 0 && cs.loadInt(8) > 0) {
+        taken = taken + 8;
+    }
+    var first: int = cs.loadInt(8);
+    var pick: int = a > 0 ? side(2) : side(3);
+    var hit: int? = bonus_for(2);
+    var miss: int? = bonus_for(0);
+    if (hit != null && miss == null) {
+        taken = taken + 16;
+    }
+    if (!(hit == null)) {
+        taken = taken + 32;
+    }
+    var v: int = hit != null ? 5 : 6;
+    var grouped: int = (t.size() > 5 && t.get<int>(9) > 0) + 1;
+    return taken + first + pick + v + grouped;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_logical_operators_evaluate_lazily",
+        "lazy_operators.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    for (name, expected) in [
+        ("taken", vec![0, 4, 20, 52]),
+        ("first", vec![5]),
+        ("pick", vec![6]),
+        ("v", vec![5]),
+        ("grouped", vec![1]),
+    ] {
+        assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
+    }
+    assert_eq!(int_returns(&doc, "side"), vec![6], "only side(3) runs");
+    let cursors: Vec<serde_json::Value> = values_of(&doc, "cs")
+        .iter()
+        .map(|v| v["r"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        vec![
+            serde_json::json!("Slice([5, 7]) @0/r0"),
+            serde_json::json!("Slice([5, 7]) @1/r0"),
+        ],
+        "cs when bound, then after `first`'s load only"
+    );
+    assert_eq!(int_returns(&doc, "compute"), vec![69], "compute returns");
+    assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
+}
+
 /// A bracketed receiver or base is the expression inside the brackets:
 /// `(cs).loadInt(8)` reads from `cs` and moves its cursor, as the second
 /// read shows; `(make()).n` reads a call's field; `(bag.items).push(9)`
