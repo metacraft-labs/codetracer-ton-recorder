@@ -7211,12 +7211,17 @@ fun main(): int {
 /// Calls written inside arithmetic or a condition run like calls
 /// written alone, left to right: a tuple read or size plus a constant, a
 /// sum of two function calls (each its own frame), two loads from one
-/// slice in one expression, and a size in an `if`.  A read past the
+/// slice in one expression, a load beside a field read (run once, not
+/// once more for the field), and a size in an `if`.  A read past the
 /// tuple's end inside arithmetic raises the same range-check error as
 /// one written alone, and its binding is not recorded.
 #[test]
 fn test_calls_inside_arithmetic_are_evaluated() {
-    const SOURCE: &str = "fun twice(x: int): int {
+    const SOURCE: &str = "struct P {
+    x: int;
+}
+
+fun twice(x: int): int {
     return x * 2;
 }
 
@@ -7230,6 +7235,9 @@ fun compute(): int {
     var cs: slice = beginCell().storeInt(7, 8).storeInt(9, 8).endCell().beginParse();
     var loaded: int = cs.loadInt(8) * 10 + cs.loadInt(8);
     var past: int = t.get<int>(5) + 1;
+    var p: P = P { x: 3 };
+    var cs2: slice = beginCell().storeInt(5, 8).storeInt(6, 8).endCell().beginParse();
+    var beside: int = cs2.loadInt(8) + p.x;
     if (t.size() > 1) {
         loaded = loaded + 100;
     }
@@ -7253,9 +7261,22 @@ fun main(): int {
         ("called", vec![14]),
         ("loaded", vec![79, 179]),
         ("past", vec![]),
+        ("beside", vec![8]),
     ] {
         assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
     }
+    let cursors: Vec<serde_json::Value> = values_of(&doc, "cs2")
+        .iter()
+        .map(|v| v["r"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        vec![
+            serde_json::json!("Slice([5, 6]) @0/r0"),
+            serde_json::json!("Slice([5, 6]) @1/r0"),
+        ],
+        "cs2 when bound, then after its one load"
+    );
     assert_eq!(int_returns(&doc, "twice"), vec![6, 8], "twice returns");
     assert_eq!(int_returns(&doc, "compute"), vec![210], "compute returns");
 
