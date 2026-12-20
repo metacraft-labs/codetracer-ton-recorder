@@ -7608,6 +7608,89 @@ fun main(): int {
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
+/// A `match` expression evaluates its scrutinee, then only the first arm
+/// whose pattern fits: a value (`1 =>`), `else`, a struct type (`Err =>`)
+/// or `null` and a nullable's type (`int =>`).  So a load in an arm not
+/// taken leaves the slice where it was for `first`, only the chosen
+/// arm's `side` call runs, and a match inside arithmetic or written over
+/// several lines (with a trailing comma) runs one arm too.
+#[test]
+fn test_match_expressions_run_one_arm() {
+    const SOURCE: &str = "struct Ok {
+    value: int;
+}
+
+struct Err {
+    code: int;
+}
+
+type Outcome = Ok | Err;
+
+fun side(k: int): int {
+    return k * 2;
+}
+
+fun compute(): int {
+    var a: int = 1;
+    var cs: slice = beginCell().storeInt(5, 8).storeInt(7, 8).endCell().beginParse();
+    var v: int = match (a) { 1 => 0, else => cs.loadInt(8) };
+    var first: int = cs.loadInt(8);
+    var w: int = match (a) { 0 => side(30), 1 => side(40), else => side(50) };
+    var x: int = 1 + match (a) { 2 => side(60), else => side(70) };
+    var y: int = match (a) {
+        1 => side(80),
+        else => side(90),
+    };
+    var o: Outcome = Err { code: 3 };
+    var z: int = match (o) { Ok => side(100), Err => side(110) };
+    var hit: int? = null;
+    var n: int = match (hit) { int => side(120), null => 1 };
+    return v + first + w + x + y + z + n;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_match_expressions_run_one_arm",
+        "match_expressions.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    for (name, expected) in [
+        ("v", vec![0]),
+        ("first", vec![5]),
+        ("w", vec![80]),
+        ("x", vec![141]),
+        ("y", vec![160]),
+        ("z", vec![220]),
+        ("n", vec![1]),
+    ] {
+        assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
+    }
+    assert_eq!(
+        int_returns(&doc, "side"),
+        vec![80, 140, 160, 220],
+        "one side call per match: side(40), side(70), side(80), side(110)"
+    );
+    let cursors: Vec<serde_json::Value> = values_of(&doc, "cs")
+        .iter()
+        .map(|v| v["r"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        vec![
+            serde_json::json!("Slice([5, 7]) @0/r0"),
+            serde_json::json!("Slice([5, 7]) @1/r0"),
+        ],
+        "cs when bound, then after `first`'s load only"
+    );
+    assert_eq!(int_returns(&doc, "compute"), vec![607], "compute returns");
+    assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
+}
+
 /// A bracketed receiver or base is the expression inside the brackets:
 /// `(cs).loadInt(8)` reads from `cs` and moves its cursor, as the second
 /// read shows; `(make()).n` reads a call's field; `(bag.items).push(9)`

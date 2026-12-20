@@ -1463,6 +1463,64 @@ impl TolkTracer {
         })
     }
 
+    /// Evaluate a `match` expression (see `parse_match_expression`) as
+    /// Tolk does: the scrutinee once, then the value of the first arm
+    /// whose pattern fits it, so a call or a load in any other arm never
+    /// runs.  A pattern is `else`, `null`, a type (a struct's, or the
+    /// `T` of a `T?` that holds a value) or a value compared with an
+    /// integer scrutinee.  `None` when no arm fits, or when a pattern
+    /// cannot be decided; then no arm runs.
+    fn eval_match_expression(
+        &mut self,
+        scrutinee: &str,
+        arms: &[(&str, &str)],
+        env: &mut HashMap<String, Value>,
+        source_path: &Path,
+        func_map: &HashMap<String, &FunctionDef>,
+    ) -> Result<Option<Value>> {
+        let Some(subject) = self.eval_expr_to_value(scrutinee, env, source_path, func_map)? else {
+            return Ok(None);
+        };
+        for &(pattern, value) in arms {
+            let fits = match (pattern, &subject) {
+                ("else", _) => Some(true),
+                ("null", subject) => Some(matches!(
+                    subject,
+                    Value::Null | Value::Nullable { value: None, .. }
+                )),
+                (_, Value::Null | Value::Nullable { value: None, .. }) => Some(false),
+                (_, Value::Struct { type_name, .. }) => {
+                    Some(strip_generic_args(type_name) == strip_generic_args(pattern))
+                }
+                (
+                    _,
+                    Value::Nullable {
+                        inner,
+                        value: Some(held),
+                    },
+                ) => {
+                    let held_type = match held.as_ref() {
+                        Value::Struct { type_name, .. } => type_name.as_str(),
+                        _ => inner.as_str(),
+                    };
+                    Some(strip_generic_args(pattern) == strip_generic_args(held_type))
+                }
+                (_, subject) => {
+                    let wanted = self
+                        .eval_expr_to_value(pattern, env, source_path, func_map)?
+                        .and_then(|value| value.as_i64());
+                    wanted.zip(subject.as_i64()).map(|(want, got)| want == got)
+                }
+            };
+            match fits {
+                Some(true) => return self.eval_expr_to_value(value, env, source_path, func_map),
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `expr` holds: its integer value is not zero.  `None` when
     /// it has no integer value.
     fn eval_truth(
@@ -1538,6 +1596,11 @@ impl TolkTracer {
         // than (see `eval_lazy`).
         if let Some(op) = split_lazy_operator(expr) {
             return self.eval_lazy(op, env, source_path, func_map);
+        }
+        // `match (<scrutinee>) { <pattern> => <value>, ... }`: the
+        // scrutinee, then one arm (see `eval_match_expression`).
+        if let Some((scrutinee, arms)) = parse_match_expression(expr) {
+            return self.eval_match_expression(scrutinee, &arms, env, source_path, func_map);
         }
         // `x == null` / `x != null`, either way round: whether a
         // nullable holds a value (TVM's `ISNULL`).  The int-only
@@ -4361,8 +4424,9 @@ fn split_top_level_equality(expr: &str) -> Option<(&str, bool, &str)> {
 /// `t.get<int>(0)`, `make().x`); each chain whose head is bracketed
 /// (`(make()).n`, `(bag.items).size()`); and each bracketed group whose
 /// top level holds a lazily evaluated operator (`(a != 0 && f(1) > 0)`),
-/// which runs as a whole.  A call's arguments belong to its range, so a
-/// call inside them is not listed apart.
+/// which runs as a whole, as does a `match (…) { … }` expression.  A
+/// call's arguments belong to its range, so a call inside them is not
+/// listed apart.
 fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = expr.as_bytes();
     let mut spans = Vec::new();
@@ -4393,6 +4457,11 @@ fn nested_call_spans(expr: &str) -> Vec<std::ops::Range<usize>> {
             && (i == 0 || !(is_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
         if !starts_word {
             i += 1;
+            continue;
+        }
+        if let Some(end) = match_expression_end(bytes, i) {
+            spans.push(i..end);
+            i = end;
             continue;
         }
         let mut calls = false;
@@ -4434,6 +4503,76 @@ fn postfix_tail(bytes: &[u8], start: usize, calls: &mut bool) -> usize {
         }
         return end;
     }
+}
+
+/// Where a `match (<scrutinee>) { <arms> }` expression starting at
+/// `start` ends: one past its closing `}`.
+fn match_expression_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let after = start + "match".len();
+    if bytes.get(start..after) != Some(b"match".as_slice())
+        || bytes.get(after).is_some_and(|&b| is_ident_byte(b))
+    {
+        return None;
+    }
+    let skip_space = |from: usize| {
+        bytes[from..]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|offset| from + offset)
+    };
+    let open = skip_space(after).filter(|&k| bytes[k] == b'(')?;
+    let close = matching_paren(bytes, open)?;
+    let brace = skip_space(close + 1).filter(|&k| bytes[k] == b'{')?;
+    let mut depth = 0i32;
+    for (k, &b) in bytes.iter().enumerate().skip(brace) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A `match` expression's scrutinee and its `<pattern> => <value>` arms
+/// (`match (a) { 1 => 0, else => cs.loadInt(8) }`), when the whole of
+/// `expr` is one.  A trailing comma after the last arm is allowed.
+fn parse_match_expression(expr: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    let expr = expr.trim();
+    let bytes = expr.as_bytes();
+    if match_expression_end(bytes, 0)? != bytes.len() {
+        return None;
+    }
+    let open = expr.find('(')?;
+    let close = matching_paren(bytes, open)?;
+    let body = expr[close + 1..].trim();
+    let inner = &body[1..body.len() - 1];
+    let mut arms = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    // A comma after the last byte ends the last arm.
+    for (k, b) in inner.bytes().chain(std::iter::once(b',')).enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                let arm = inner[start..k].trim();
+                start = k + 1;
+                // An empty arm is the comma after the last one.
+                if !arm.is_empty() {
+                    let (pattern, value) = arm.split_once("=>")?;
+                    arms.push((pattern.trim(), value.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let scrutinee = expr[open + 1..close].trim();
+    (!scrutinee.is_empty() && !arms.is_empty()).then_some((scrutinee, arms))
 }
 
 /// An operator Tolk evaluates lazily, found at the top level of an
@@ -5340,6 +5479,33 @@ fun main(): int {
         );
         assert_eq!(spans("(f(1) + 2) * 3"), vec!["f(1)"]);
         assert!(spans("a + b.c").is_empty());
+        assert_eq!(
+            spans("1 + match (a) { 2 => f(6), else => g(7) } * 2"),
+            vec!["match (a) { 2 => f(6), else => g(7) }"]
+        );
+        assert_eq!(spans("matches(3) + 1"), vec!["matches(3)"]);
+    }
+
+    #[test]
+    fn test_parse_match_expression_splits_its_arms() {
+        assert_eq!(
+            parse_match_expression("match (a) { 1 => 0, else => cs.loadInt(8) }"),
+            Some(("a", vec![("1", "0"), ("else", "cs.loadInt(8)")]))
+        );
+        assert_eq!(
+            parse_match_expression("match (o) {\n    Ok => f(g(1), 2),\n    Err => (3, 4),\n}"),
+            Some(("o", vec![("Ok", "f(g(1), 2)"), ("Err", "(3, 4)")]))
+        );
+        for expr in [
+            "match (a) { 1 => 0 } + 1",
+            "match (a) { }",
+            "match (a) { 1 }",
+            "match () { 1 => 0 }",
+            "matches (a) { 1 => 0 }",
+            "f(a)",
+        ] {
+            assert_eq!(parse_match_expression(expr), None, "{expr}");
+        }
     }
 
     #[test]
