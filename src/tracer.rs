@@ -2681,6 +2681,25 @@ fn strip_as_casts(input: &str) -> String {
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 j += 1;
             }
+            // The type's own arguments (`as Box<int>`) and a nullable
+            // `?` (`as int?`) belong to the cast too.
+            if bytes.get(j) == Some(&b'<') {
+                let mut depth = 0i32;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'<' => depth += 1,
+                        b'>' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if bytes.get(j) == Some(&b'?') {
+                j += 1;
+            }
             i = j;
             continue;
         }
@@ -4540,8 +4559,9 @@ fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
 }
 
 /// Where the type arguments opening at `open` (`<int>` in
-/// `t.get<int>(0)`) end: the index of their closing `>`, when `open`
-/// holds a `<` whose matching `>` is followed straight by a call's `(`.
+/// `t.get<int>(0)`, `<int?>` in `Box<int?> { value: null }`) end: the
+/// index of their closing `>`, when `open` holds a `<` whose matching `>`
+/// is followed straight by a call's `(`, or by a struct literal's `{`.
 /// A `<` that compares (`a < b`) has no such `>`.
 fn generic_args_end(bytes: &[u8], open: usize) -> Option<usize> {
     if bytes.get(open) != Some(&b'<') {
@@ -4554,7 +4574,9 @@ fn generic_args_end(bytes: &[u8], open: usize) -> Option<usize> {
             b'>' => {
                 depth -= 1;
                 if depth == 0 {
-                    return (bytes.get(k + 1) == Some(&b'(')).then_some(k);
+                    let literal =
+                        bytes[k + 1..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+                    return (bytes.get(k + 1) == Some(&b'(') || literal).then_some(k);
                 }
             }
             b if b.is_ascii_alphanumeric()
@@ -5318,5 +5340,21 @@ fun main(): int {
         );
         assert_eq!(spans("(f(1) + 2) * 3"), vec!["f(1)"]);
         assert!(spans("a + b.c").is_empty());
+    }
+
+    #[test]
+    fn test_casts_and_type_arguments_keep_their_operators_apart() {
+        assert_eq!(
+            strip_as_casts("a > 5 ? side(21) as int? : null"),
+            "a > 5 ? side(21) : null"
+        );
+        assert_eq!(strip_as_casts("b as Box<int?>"), "b");
+        assert_eq!(strip_as_casts("x as int ? 1 : 2"), "x ? 1 : 2");
+        assert_eq!(strip_as_casts("n as int < 5"), "n < 5");
+        let ends = |expr: &str, open: usize| generic_args_end(expr.as_bytes(), open);
+        assert_eq!(ends("Box<int?> { value: 1 }", 3), Some(8));
+        assert_eq!(ends("t.get<int>(0)", 5), Some(9));
+        assert_eq!(ends("a < b ? Box<int> { v: 1 } : c", 2), None);
+        assert_eq!(ends("a < b", 2), None);
     }
 }

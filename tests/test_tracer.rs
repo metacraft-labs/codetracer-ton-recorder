@@ -7476,10 +7476,16 @@ fun main(): int {
 /// (no `side(4)` or `side(5)` frame, the slice keeps its first item for
 /// `first`), and a conditional calls one side.  Null checks combine like
 /// any other condition, and a bracketed `&&` inside arithmetic is lazy
-/// too.  A truth value is 1 or 0, as a comparison's is.
+/// too.  A truth value is 1 or 0, as a comparison's is.  An operand that
+/// names a nullable or generic type (`side(21) as int?`, `Box<int?> {
+/// ... }`) does not hide the conditional, and `first as int?` widens.
 #[test]
 fn test_logical_operators_evaluate_lazily() {
-    const SOURCE: &str = "fun side(x: int): int {
+    const SOURCE: &str = "struct Box<T> {
+    value: T;
+}
+
+fun side(x: int): int {
     return x * 2;
 }
 
@@ -7519,7 +7525,11 @@ fun compute(): int {
     }
     var v: int = hit != null ? 5 : 6;
     var grouped: int = (t.size() > 5 && t.get<int>(9) > 0) + 1;
-    return taken + first + pick + v + grouped;
+    var pick2: int = a == 0 ? side(7) : side(8);
+    var maybe: int? = a > 5 ? side(21) as int? : null;
+    var boxed: Box<int?> = a > 5 ? Box<int?> { value: side(1) } : Box<int?> { value: 4 };
+    var widened: int? = first as int?;
+    return taken + first + pick + v + grouped + pick2;
 }
 
 fun main(): int {
@@ -7539,10 +7549,49 @@ fun main(): int {
         ("pick", vec![6]),
         ("v", vec![5]),
         ("grouped", vec![1]),
+        ("pick2", vec![14]),
     ] {
         assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
     }
-    assert_eq!(int_returns(&doc, "side"), vec![6], "only side(3) runs");
+    let nullable = |case: &str, contents: serde_json::Value| {
+        serde_json::json!({
+            "kind": "Variant",
+            "discriminator": case,
+            "contents": contents,
+            "type": "int?",
+        })
+    };
+    assert_eq!(
+        values_of(&doc, "maybe"),
+        vec![nullable(
+            "null",
+            serde_json::json!({"kind": "None", "type": "null"})
+        )],
+        "maybe: the conditional's null side"
+    );
+    assert_eq!(
+        values_of(&doc, "widened"),
+        vec![nullable(
+            "int",
+            serde_json::json!({"kind": "Int", "i": 5, "type": "int"})
+        )],
+        "widened: first as int?"
+    );
+    let boxed = values_of(&doc, "boxed");
+    assert_eq!(boxed.len(), 1, "boxed is bound once: {boxed:?}");
+    assert_eq!(
+        (&boxed[0]["kind"], &boxed[0]["type"]),
+        (
+            &serde_json::json!("Struct"),
+            &serde_json::json!("Box<int?>")
+        ),
+        "boxed: the conditional's other Box<int?>"
+    );
+    assert_eq!(
+        int_returns(&doc, "side"),
+        vec![6, 14],
+        "side(3) and side(7) run; no other side does"
+    );
     let cursors: Vec<serde_json::Value> = values_of(&doc, "cs")
         .iter()
         .map(|v| v["r"].clone())
@@ -7555,7 +7604,7 @@ fun main(): int {
         ],
         "cs when bound, then after `first`'s load only"
     );
-    assert_eq!(int_returns(&doc, "compute"), vec![69], "compute returns");
+    assert_eq!(int_returns(&doc, "compute"), vec![83], "compute returns");
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
