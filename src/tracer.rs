@@ -2340,7 +2340,12 @@ impl TolkTracer {
                                 .and_then(|i| usize::try_from(i).ok())
                                 .and_then(|i| items.get(i).cloned());
                             match item {
-                                Some(v) => Ok(Some(v)),
+                                // `get<T>` reads the item as its type
+                                // argument `T`.
+                                Some(v) => Ok(Some(match method_type_args(expr).first() {
+                                    Some(t) => lift_to_declared_type(&self.resolve_type(t), v),
+                                    None => v,
+                                })),
                                 None => {
                                     let message = format!(
                                         "{expr}: index {} is past the end of a tuple of length {} \
@@ -3425,10 +3430,12 @@ fn lift_to_declared_type(type_name: &str, value: Value) -> Value {
 }
 
 /// The type an untyped binding takes from its first value, for the
-/// kinds a later assignment must keep: a `T?`, a `coin`, an `address`.
-/// Every other value leaves the binding without a recorded type.
+/// kinds a later assignment must keep: an `int`, a `T?`, a `coin`, an
+/// `address`.  Every other value leaves the binding without a recorded
+/// type.
 fn inferred_type_of(value: &Value) -> Option<String> {
     match value {
+        Value::Int(_) => Some("int".to_string()),
         Value::Nullable { inner, .. } => Some(format!("{inner}?")),
         Value::Coin(_) => Some("coin".to_string()),
         Value::Address { .. } => Some("address".to_string()),
@@ -4057,6 +4064,20 @@ fn parse_method_call(expr: &str) -> Option<(&str, &str, Vec<String>)> {
         split_top_level_commas(inner)
     };
     Some((lhs, method, args))
+}
+
+/// The type arguments written on a method call's name: `["coin"]` for
+/// `t.get<coin>(0)`, empty when it has none.
+fn method_type_args(expr: &str) -> Vec<String> {
+    let expr = expr.trim();
+    let Some(open) = call_open_paren(expr) else {
+        return Vec::new();
+    };
+    let pre_call = expr[..open].trim_end();
+    pre_call
+        .rfind('.')
+        .map(|dot| generic_args(&pre_call[dot + 1..]))
+        .unwrap_or_default()
 }
 
 /// Split a string on top-level commas (commas at depth 0 across all
@@ -4722,7 +4743,8 @@ fun main(): int {
             Some("cell?".to_string())
         );
         assert_eq!(inferred_type_of(&Value::Coin(1)), Some("coin".to_string()));
-        assert_eq!(inferred_type_of(&Value::Int(1)), None);
+        assert_eq!(inferred_type_of(&Value::Int(1)), Some("int".to_string()));
+        assert_eq!(inferred_type_of(&Value::Tuple(Vec::new())), None);
     }
 
     /// A message hook's formals take TVM's stack slots from the top:

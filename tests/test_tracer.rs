@@ -7288,6 +7288,53 @@ fun main(): int {
     );
 }
 
+/// A local declared without a type has the type of its first value and
+/// keeps it: `var x = 5;` is an `int`, so `x = myBalance();` stores the
+/// coin amount as an `int`.  A tuple read names its result's type in
+/// its type argument: `t.get<coin>(0)` is a `coin`, `t.get<int>(0)` an
+/// `int`, whatever the item was pushed as.
+#[test]
+fn test_untyped_locals_take_their_first_type() {
+    const SOURCE: &str = "fun compute(): int {
+    var x = 5;
+    x = myBalance();
+    var t: tuple = createEmptyTuple();
+    t.push(7);
+    val c = t.get<coin>(0);
+    val n = t.get<int>(0);
+    return x;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_untyped_locals_take_their_first_type",
+        "untyped_locals.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    let typed = |i: i64, ty: &str| serde_json::json!({"kind": "Int", "i": i, "type": ty});
+    assert_eq!(
+        values_of(&doc, "x"),
+        vec![typed(5, "int"), typed(2_000_000_000, "int")],
+        "x: an int, before and after `x = myBalance()`"
+    );
+    assert_eq!(
+        values_of(&doc, "c"),
+        vec![typed(7, "coin")],
+        "t.get<coin>(0)"
+    );
+    assert_eq!(values_of(&doc, "n"), vec![typed(7, "int")], "t.get<int>(0)");
+    assert_eq!(
+        int_returns(&doc, "compute"),
+        vec![2_000_000_000],
+        "compute returns"
+    );
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================
