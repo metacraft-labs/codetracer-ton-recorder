@@ -7335,6 +7335,119 @@ fun main(): int {
     );
 }
 
+/// Generic structs and nullable receivers dispatch as Tolk does.  A
+/// `Box { value: 7 }` literal bound as a `Box<int>` takes that
+/// instantiation, and `b.peek()` runs the method declared on `Box`.  An
+/// `Ok { value: 40 }` bound as an `Ok<int>` is the union's `Ok`
+/// constructor, so `match` takes the `Ok(v)` arm with `v` = 40, as an
+/// `Err` takes the `Err(c)` arm.  A `slice?` past its null check takes
+/// `loadInt` as a `slice`, and stays a `slice?` with its cursor moved.
+#[test]
+fn test_generic_structs_and_nullable_receivers_dispatch() {
+    const SOURCE: &str = "struct Box<T> {
+    value: T;
+}
+
+struct Ok<T> {
+    value: T;
+}
+
+struct Err {
+    code: int;
+}
+
+type Outcome = Ok | Err;
+
+fun (self Box) peek(): int {
+    return self.value;
+}
+
+fun settle(o: Outcome): int {
+    var result: int = 0;
+    match (o) {
+        Ok(v) => { result = v; };
+        Err(c) => { result = 0 - c; };
+    }
+    return result;
+}
+
+fun compute(): int {
+    var b: Box<int> = Box { value: 7 };
+    var p: int = b.peek();
+    var ok: Ok<int> = Ok { value: 40 };
+    var good: int = settle(ok);
+    var err: Err = Err { code: 3 };
+    var bad: int = settle(err);
+    var ms: slice? = beginCell().storeInt(5, 8).storeInt(6, 8).endCell().beginParse();
+    var first: int = 0;
+    if (ms != null) {
+        first = ms.loadInt(8);
+    }
+    return p + good + bad + first;
+}
+
+fun main(): int {
+    return compute();
+}
+";
+    let Some((doc, _source_path, _dir)) = record_inline(
+        "test_generic_structs_and_nullable_receivers_dispatch",
+        "generic_nullable.tolk",
+        SOURCE,
+    ) else {
+        return;
+    };
+    let int = |i: i64| serde_json::json!({"kind": "Int", "i": i, "type": "int"});
+    let boxed = serde_json::json!({"kind": "Struct", "field_values": [int(7)], "type": "Box<int>"});
+    assert_eq!(values_of(&doc, "b"), vec![boxed.clone()], "b");
+    let peeks = call_entries_of(&doc, "Box.peek");
+    assert_eq!(peeks.len(), 1, "Box.peek calls");
+    let receiver: Vec<(&str, serde_json::Value)> = peeks[0]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| {
+            (
+                a["varname"].as_str().expect("varname"),
+                named_types(&doc, &a["value"]),
+            )
+        })
+        .collect();
+    assert_eq!(receiver, vec![("self", boxed)], "Box.peek's receiver");
+    assert_eq!(int_returns(&doc, "Box.peek"), vec![7], "Box.peek returns");
+
+    let variant = |ctor: &str, field: i64| {
+        serde_json::json!({
+            "kind": "Variant",
+            "discriminator": ctor,
+            "contents": {"kind": "Struct", "field_values": [int(field)], "type": ctor},
+            "type": ctor,
+        })
+    };
+    assert_eq!(values_of(&doc, "ok"), vec![variant("Ok<int>", 40)], "ok");
+    assert_eq!(values_of(&doc, "err"), vec![variant("Err", 3)], "err");
+    assert_eq!(int_payloads(&values_of(&doc, "v")), vec![40], "Ok(v)");
+    assert_eq!(int_payloads(&values_of(&doc, "c")), vec![3], "Err(c)");
+    assert_eq!(int_returns(&doc, "settle"), vec![40, -3], "settle returns");
+
+    let slice_at = |pos: usize| {
+        serde_json::json!({
+            "kind": "Variant",
+            "discriminator": "slice",
+            "contents": {"kind": "Raw", "r": format!("Slice([5, 6]) @{pos}/r0"), "type": "TolkSlice"},
+            "type": "slice?",
+        })
+    };
+    assert_eq!(
+        values_of(&doc, "ms"),
+        vec![slice_at(0), slice_at(1)],
+        "ms when bound, then after `ms.loadInt(8)`"
+    );
+    assert_eq!(int_payloads(&values_of(&doc, "first")), vec![0, 5], "first");
+    assert_eq!(int_returns(&doc, "compute"), vec![49], "compute returns");
+    assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
+}
+
 // ===========================================================================
 // CLI smoke + env-var tests
 // ===========================================================================
