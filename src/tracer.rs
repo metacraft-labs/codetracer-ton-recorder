@@ -2571,21 +2571,30 @@ fn value_env_to_i64_map(env: &HashMap<String, Value>) -> HashMap<String, i64> {
 /// `(bag.items)`).  `None` for anything else (a call result, an
 /// expression).
 fn place_path(place: &str) -> Option<(&str, Vec<&str>)> {
+    let is_segment =
+        |segment: &str| is_simple_identifier(segment) || segment.parse::<usize>().is_ok();
     let mut place = place.trim();
     while let Some(inner) = strip_enclosing_parens(place) {
         place = inner;
     }
-    let mut segments = place.split('.').map(str::trim);
-    let mut root = segments.next()?;
-    while let Some(inner) = strip_enclosing_parens(root) {
-        root = inner;
+    if place.starts_with('(') {
+        // A bracketed place with more fields after it: `(o.inner).items`.
+        let close = matching_paren(place.as_bytes(), 0)?;
+        let (root, mut path) = place_path(&place[1..close])?;
+        for segment in place[close + 1..].trim().strip_prefix('.')?.split('.') {
+            let segment = segment.trim();
+            if !is_segment(segment) {
+                return None;
+            }
+            path.push(segment);
+        }
+        return Some((root, path));
     }
+    let mut segments = place.split('.').map(str::trim);
+    let root = segments.next()?;
     let path: Vec<&str> = segments.collect();
-    (is_simple_identifier(root)
-        && path
-            .iter()
-            .all(|segment| is_simple_identifier(segment) || segment.parse::<usize>().is_ok()))
-    .then_some((root, path))
+    (is_simple_identifier(root) && path.iter().all(|segment| is_segment(segment)))
+        .then_some((root, path))
 }
 
 /// Store `value` in the place `place` names — a local (`items`) or a
@@ -5282,7 +5291,12 @@ fun main(): int {
         assert_eq!(place_path("(cs)"), Some(("cs", vec![])));
         assert_eq!(place_path("(bag).items"), Some(("bag", vec!["items"])));
         assert_eq!(place_path("(bag.items)"), Some(("bag", vec!["items"])));
+        assert_eq!(
+            place_path("(o.inner).items"),
+            Some(("o", vec!["inner", "items"]))
+        );
         assert_eq!(place_path("make().items"), None);
+        assert_eq!(place_path("(make()).items"), None);
     }
 
     #[test]

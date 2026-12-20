@@ -7562,12 +7562,17 @@ fun main(): int {
 /// A bracketed receiver or base is the expression inside the brackets:
 /// `(cs).loadInt(8)` reads from `cs` and moves its cursor, as the second
 /// read shows; `(make()).n` reads a call's field; `(bag.items).push(9)`
-/// grows the field in place; `(bag as Bag).n` reads through a cast.
+/// grows the field in place; `(bag as Bag).n` reads through a cast;
+/// `(o.inner).items.push(2)` grows a field of a bracketed field.
 #[test]
 fn test_bracketed_receivers_resolve() {
     const SOURCE: &str = "struct Bag {
     items: tuple;
     n: int;
+}
+
+struct Outer {
+    inner: Bag;
 }
 
 fun make(): Bag {
@@ -7582,7 +7587,10 @@ fun compute(): int {
     var bag: Bag = make();
     (bag.items).push(9);
     var e: int = (bag as Bag).n + (bag.items).size();
-    return a + b + c + e;
+    var o: Outer = Outer { inner: make() };
+    (o.inner).items.push(2);
+    var f: int = (o.inner).items.size();
+    return a + b + c + e + f;
 }
 
 fun main(): int {
@@ -7601,6 +7609,7 @@ fun main(): int {
         ("b", vec![7]),
         ("c", vec![5]),
         ("e", vec![5]),
+        ("f", vec![1]),
     ] {
         assert_eq!(int_payloads(&values_of(&doc, name)), expected, "{name}");
     }
@@ -7632,8 +7641,23 @@ fun main(): int {
         vec![vec![], vec![9]],
         "bag.items when bound, then after the push"
     );
-    assert_eq!(call_entries_of(&doc, "make").len(), 2, "make calls");
-    assert_eq!(int_returns(&doc, "compute"), vec![22], "compute returns");
+    let inner_items: Vec<Vec<i64>> = values_of(&doc, "o")
+        .iter()
+        .map(|o| {
+            int_payloads(
+                o["field_values"][0]["field_values"][0]["elements"]
+                    .as_array()
+                    .expect("inner.items"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        inner_items,
+        vec![vec![], vec![2]],
+        "o.inner.items when bound, then after the push"
+    );
+    assert_eq!(call_entries_of(&doc, "make").len(), 3, "make calls");
+    assert_eq!(int_returns(&doc, "compute"), vec![23], "compute returns");
     assert!(events_of_kind(&doc, "io").is_empty(), "no io events");
 }
 
