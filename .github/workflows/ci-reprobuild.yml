@@ -93,7 +93,10 @@ jobs:
         # (codetracer-trace-format, codetracer-trace-format-nim) at the
         # workspace-lock-pinned revisions before materialising the env.
         id: dev-env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        # Pinned by full commit, and given no GitHub token and no App key:
+        # every repository this job reads (its siblings and the flake's
+        # inputs) answers an anonymous read, so nothing here needs one.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
         env:
           WINDOWS_DIY_ARCH_OVERRIDE: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
         with:
@@ -102,11 +105,6 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # with the companion revisions that pinned revision locks. Windows
           # ARM64 runs it as x64 under emulation.
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # A job-scoped broker re-mints the Nix GitHub credential while
-          # setup and the build run, so it outlives the token's one hour.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           # Read the private cache only: without `attic-cache` nothing is
