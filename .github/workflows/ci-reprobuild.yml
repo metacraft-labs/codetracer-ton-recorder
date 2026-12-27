@@ -66,7 +66,7 @@ jobs:
 
       - name: Setup declared Unix Nix environment
         if: runner.os != 'Windows'
-        uses: metacraft-labs/metacraft-github-actions/setup-nix@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-25
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591 # given no token; accepted from 7fb3fc8a on
 
       - name: Expose owning non-SIP Bash
         if: runner.os != 'Windows'
@@ -253,7 +253,7 @@ jobs:
 
       - name: Setup declared Unix Nix environment
         if: runner.os != 'Windows'
-        uses: metacraft-labs/metacraft-github-actions/setup-nix@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-25
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@34504b1dd1d8f5d67dee2c3c24026960e754d591 # given no token; accepted from 7fb3fc8a on
 
       - name: Expose owning non-SIP Bash
         if: runner.os != 'Windows'
