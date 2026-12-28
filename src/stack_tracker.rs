@@ -523,4 +523,83 @@ mod tests {
         assert_eq!(all_vars[3], ("doubled".to_string(), 84));
         assert_eq!(all_vars[4], ("final_result".to_string(), 94));
     }
+
+    /// Two-byte (`é`), three-byte (`€`) and four-byte (`😀`) characters,
+    /// each paired with an ASCII stand-in used to build the twin expression.
+    const NON_ASCII_TWINS: &[(char, char)] = &[('é', 'e'), ('€', 'E'), ('😀', 'X')];
+
+    fn ascii_twin(expr: &str, non_ascii: char, ascii: char) -> String {
+        expr.replace(non_ascii, &ascii.to_string())
+    }
+
+    fn assert_split_matches_ascii_twin(unicode_expr: &str, non_ascii: char, ascii: char) {
+        let twin = ascii_twin(unicode_expr, non_ascii, ascii);
+        match (split_binary_expr(unicode_expr), split_binary_expr(&twin)) {
+            (Some((u_left, u_op, u_right)), Some((a_left, a_op, a_right))) => {
+                assert_eq!(u_op, a_op, "{unicode_expr:?} vs {twin:?}");
+                assert_eq!(
+                    ascii_twin(u_left, non_ascii, ascii),
+                    a_left,
+                    "left of {unicode_expr:?}"
+                );
+                assert_eq!(
+                    ascii_twin(u_right, non_ascii, ascii),
+                    a_right,
+                    "right of {unicode_expr:?}"
+                );
+            }
+            (None, None) => {}
+            (got, expected) => panic!(
+                "split of {unicode_expr:?} was {got:?}, ASCII twin {twin:?} was {expected:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn split_binary_expr_three_byte_char_before_plus_does_not_panic() {
+        // `€` is three bytes, so `+` sits at char index 2. Slicing
+        // `expr[..2]` panics: byte 2 is inside `€`. Before the fix this
+        // test panics rather than returning a split.
+        assert_eq!(split_binary_expr("€ + 1"), Some(("€", ArithOp::Add, "1")));
+    }
+
+    #[test]
+    fn split_binary_expr_non_ascii_matches_ascii_twin() {
+        for &(non_ascii, ascii) in NON_ASCII_TWINS {
+            let before_plus = format!("{non_ascii} + 1");
+            let after_plus = format!("a + {non_ascii}");
+            let inside_plus = format!("a + ({non_ascii} - 1)");
+            let before_mul = format!("{non_ascii} * 2");
+            let after_mul = format!("a * {non_ascii}");
+            let inside_mul = format!("a * ({non_ascii} / 2)");
+            for expr in [
+                before_plus.as_str(),
+                after_plus.as_str(),
+                inside_plus.as_str(),
+                before_mul.as_str(),
+                after_mul.as_str(),
+                inside_mul.as_str(),
+            ] {
+                assert_split_matches_ascii_twin(expr, non_ascii, ascii);
+            }
+        }
+    }
+
+    #[test]
+    fn split_binary_expr_keeps_ascii_precedence_and_sign_handling() {
+        assert_eq!(
+            split_binary_expr("a + b * c"),
+            Some(("a", ArithOp::Add, "b * c"))
+        );
+        assert_eq!(
+            split_binary_expr("a + b - c"),
+            Some(("a + b", ArithOp::Sub, "c"))
+        );
+        assert_eq!(split_binary_expr("x * -1"), Some(("x", ArithOp::Mul, "-1")));
+        assert_eq!(split_binary_expr("a - -1"), Some(("a", ArithOp::Sub, "-1")));
+        assert_eq!(
+            split_binary_expr("a + (b - c)"),
+            Some(("a", ArithOp::Add, "(b - c)"))
+        );
+    }
 }

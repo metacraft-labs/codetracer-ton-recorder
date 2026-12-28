@@ -804,4 +804,297 @@ mod tests {
         assert_eq!(tvm_eval_expr("sum_val * 2", &known), Some(84));
         assert_eq!(tvm_eval_expr("doubled + a", &known), Some(94));
     }
+
+    /// Two-byte (`é`), three-byte (`€`) and four-byte (`😀`) characters,
+    /// each paired with an ASCII stand-in used to build the twin expression.
+    const NON_ASCII_TWINS: &[(char, char)] = &[('é', 'e'), ('€', 'E'), ('😀', 'X')];
+
+    fn ascii_twin(expr: &str, non_ascii: char, ascii: char) -> String {
+        expr.replace(non_ascii, &ascii.to_string())
+    }
+
+    fn known_pair(non_ascii: char, ascii: char) -> (HashMap<String, i64>, HashMap<String, i64>) {
+        let mut unicode = HashMap::new();
+        unicode.insert(non_ascii.to_string(), 7);
+        unicode.insert("a".to_string(), 4);
+        unicode.insert("b".to_string(), 3);
+        let mut twin = HashMap::new();
+        twin.insert(ascii.to_string(), 7);
+        twin.insert("a".to_string(), 4);
+        twin.insert("b".to_string(), 3);
+        (unicode, twin)
+    }
+
+    fn assert_parse_matches_ascii_twin(unicode_expr: &str, non_ascii: char, ascii: char) {
+        let twin = ascii_twin(unicode_expr, non_ascii, ascii);
+        let (unicode_known, twin_known) = known_pair(non_ascii, ascii);
+        let parsed_unicode = parse_expr(unicode_expr, &unicode_known);
+        let parsed_twin = parse_expr(&twin, &twin_known);
+        assert_eq!(
+            format!("{parsed_unicode:?}"),
+            format!("{parsed_twin:?}"),
+            "{unicode_expr:?} vs {twin:?}"
+        );
+    }
+
+    fn assert_find_matches_ascii_twin(
+        unicode_expr: &str,
+        non_ascii: char,
+        ascii: char,
+        op: &str,
+        found_unicode: Option<usize>,
+        found_twin: Option<usize>,
+    ) {
+        let twin = ascii_twin(unicode_expr, non_ascii, ascii);
+        match (found_unicode, found_twin) {
+            (Some(u_pos), Some(a_pos)) => {
+                assert!(
+                    unicode_expr.is_char_boundary(u_pos),
+                    "{unicode_expr:?} index {u_pos} is not a char boundary"
+                );
+                assert!(
+                    twin.is_char_boundary(a_pos),
+                    "{twin:?} index {a_pos} is not a char boundary"
+                );
+                assert_eq!(
+                    &unicode_expr[u_pos..u_pos + op.len()],
+                    op,
+                    "{unicode_expr:?} did not land on {op:?}"
+                );
+                assert_eq!(&twin[a_pos..a_pos + op.len()], op, "{twin:?}");
+                assert_eq!(
+                    ascii_twin(&unicode_expr[..u_pos], non_ascii, ascii),
+                    twin[..a_pos],
+                    "left of {unicode_expr:?}"
+                );
+                assert_eq!(
+                    ascii_twin(&unicode_expr[u_pos + op.len()..], non_ascii, ascii),
+                    twin[a_pos + op.len()..],
+                    "right of {unicode_expr:?}"
+                );
+            }
+            (None, None) => {}
+            (got, expected) => {
+                panic!("find in {unicode_expr:?} was {got:?}, ASCII twin {twin:?} was {expected:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn parse_expr_three_byte_char_before_plus_does_not_panic() {
+        // `€` is three bytes, so `+` is at char index 2. Slicing
+        // `expr[..2]` panics because byte 2 is inside `€`. Before the
+        // fix this test panics rather than returning an AST.
+        let mut known = HashMap::new();
+        known.insert("€".to_string(), 7);
+        let parsed = parse_expr("€ + 1", &known).expect("parses");
+        let mut twin = HashMap::new();
+        twin.insert("E".to_string(), 7);
+        assert_eq!(
+            format!("{parsed:?}"),
+            format!(
+                "{:?}",
+                parse_expr("E + 1", &twin).expect("ASCII twin parses")
+            )
+        );
+    }
+
+    #[test]
+    fn parse_expr_non_ascii_plus_minus_mul_div_mod_matches_ascii_twin() {
+        for &(non_ascii, ascii) in NON_ASCII_TWINS {
+            let cases = [
+                format!("{non_ascii} + 1"),
+                format!("a + {non_ascii}"),
+                format!("a + ({non_ascii} - 1)"),
+                format!("{non_ascii} - 1"),
+                format!("a - {non_ascii}"),
+                format!("a - ({non_ascii} + 1)"),
+                format!("{non_ascii} * 2"),
+                format!("a * {non_ascii}"),
+                format!("a * ({non_ascii} / 2)"),
+                format!("{non_ascii} / 2"),
+                format!("a / {non_ascii}"),
+                format!("a / ({non_ascii} * 2)"),
+                format!("{non_ascii} % 2"),
+                format!("a % {non_ascii}"),
+                format!("a % ({non_ascii} * 2)"),
+            ];
+            for expr in &cases {
+                assert_parse_matches_ascii_twin(expr, non_ascii, ascii);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_expr_keeps_ascii_precedence_and_sign_handling() {
+        let mut known = HashMap::new();
+        known.insert("a".to_string(), 2);
+        known.insert("b".to_string(), 3);
+        known.insert("c".to_string(), 4);
+        known.insert("x".to_string(), 7);
+
+        let plus_then_mul = parse_expr("a + b * c", &known).expect("parses");
+        match plus_then_mul {
+            Expr::BinOp {
+                op: BinOp::Add,
+                left,
+                right,
+            } => {
+                assert_eq!(format!("{left:?}"), format!("{:?}", Expr::Literal(2)));
+                match *right {
+                    Expr::BinOp { op: BinOp::Mul, .. } => {}
+                    other => panic!("right of + should be *, got {other:?}"),
+                }
+            }
+            other => panic!("expected Add at the top, got {other:?}"),
+        }
+
+        // `+`/`-` share a precedence level and scan right-to-left, so
+        // `a + b - c` splits at the last operator.
+        match parse_expr("a + b - c", &known).expect("parses") {
+            Expr::BinOp {
+                op: BinOp::Sub,
+                right,
+                ..
+            } => assert_eq!(format!("{right:?}"), format!("{:?}", Expr::Literal(4))),
+            other => panic!("expected Sub at the top, got {other:?}"),
+        }
+
+        // Existing sign handling: a leading `-5` is an integer literal,
+        // and `x * -1` does not parse as a binary subtraction.
+        assert_eq!(tvm_eval_expr("-5", &known), Some(-5));
+        assert!(parse_expr("x * -1", &known).is_none());
+    }
+
+    #[test]
+    fn find_top_level_op_non_ascii_matches_ascii_twin() {
+        for &(non_ascii, ascii) in NON_ASCII_TWINS {
+            let cases = [
+                (format!("{non_ascii} == 1"), "=="),
+                (format!("a == {non_ascii}"), "=="),
+                (format!("a == ({non_ascii} != 1)"), "=="),
+                (format!("{non_ascii} != 1"), "!="),
+                (format!("a != {non_ascii}"), "!="),
+                (format!("a != ({non_ascii} == 1)"), "!="),
+                (format!("{non_ascii} <= 1"), "<="),
+                (format!("a <= {non_ascii}"), "<="),
+                (format!("a <= ({non_ascii} >= 1)"), "<="),
+                (format!("{non_ascii} >= 1"), ">="),
+                (format!("a >= {non_ascii}"), ">="),
+                (format!("a >= ({non_ascii} <= 1)"), ">="),
+                (format!("{non_ascii} << 1"), "<<"),
+                (format!("a << {non_ascii}"), "<<"),
+                (format!("a << ({non_ascii} >> 1)"), "<<"),
+                (format!("{non_ascii} >> 1"), ">>"),
+                (format!("a >> {non_ascii}"), ">>"),
+                (format!("a >> ({non_ascii} << 1)"), ">>"),
+            ];
+            for (expr, op) in &cases {
+                let twin = ascii_twin(expr, non_ascii, ascii);
+                assert_find_matches_ascii_twin(
+                    expr,
+                    non_ascii,
+                    ascii,
+                    op,
+                    find_top_level_op(expr, op),
+                    find_top_level_op(&twin, op),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_top_level_op_three_byte_char_before_eq_does_not_panic() {
+        // Char index 2 is inside `€`; using it as a byte offset panics.
+        let pos = find_top_level_op("€ == 1", "==").expect("finds ==");
+        assert_eq!(&"€ == 1"[pos..pos + 2], "==");
+        assert_eq!(&"€ == 1"[..pos], "€ ");
+    }
+
+    #[test]
+    fn find_top_level_single_bitwise_non_ascii_matches_ascii_twin() {
+        for &(non_ascii, ascii) in NON_ASCII_TWINS {
+            for op in ['|', '^', '&'] {
+                let cases = [
+                    format!("{non_ascii} {op} 1"),
+                    format!("a {op} {non_ascii}"),
+                    format!("a {op} ({non_ascii} {op} 1)"),
+                ];
+                for expr in &cases {
+                    let twin = ascii_twin(expr, non_ascii, ascii);
+                    let op_str = op.to_string();
+                    assert_find_matches_ascii_twin(
+                        expr,
+                        non_ascii,
+                        ascii,
+                        &op_str,
+                        find_top_level_single_bitwise(expr, op),
+                        find_top_level_single_bitwise(&twin, op),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_top_level_single_bitwise_three_byte_char_before_or_does_not_panic() {
+        let pos = find_top_level_single_bitwise("€ | 1", '|').expect("finds |");
+        assert_eq!(&"€ | 1"[pos..pos + 1], "|");
+        assert_eq!(&"€ | 1"[..pos], "€ ");
+    }
+
+    #[test]
+    fn find_top_level_single_bitwise_skips_doubled_operators() {
+        assert_eq!(find_top_level_single_bitwise("a || b", '|'), None);
+        assert_eq!(find_top_level_single_bitwise("a && b", '&'), None);
+        assert_eq!(find_top_level_single_bitwise("a ^^ b", '^'), None);
+        assert_eq!(find_top_level_single_bitwise("a | b", '|'), Some(2));
+        // A doubled operator after a non-ASCII name is still skipped, and
+        // a following single operator is still found.
+        let expr = "é || a | b";
+        let pos = find_top_level_single_bitwise(expr, '|').expect("finds single |");
+        assert_eq!(&expr[pos..pos + 1], "|");
+        assert_eq!(&expr[pos + 1..], " b");
+    }
+
+    #[test]
+    fn find_top_level_single_comparison_non_ascii_matches_ascii_twin() {
+        for &(non_ascii, ascii) in NON_ASCII_TWINS {
+            for op in ["<", ">"] {
+                let cases = [
+                    format!("{non_ascii} {op} 1"),
+                    format!("a {op} {non_ascii}"),
+                    format!("a {op} ({non_ascii} {op} 1)"),
+                    format!("{non_ascii} {op}= 1"),
+                    format!("a ={op} {non_ascii}"),
+                ];
+                for expr in &cases {
+                    let twin = ascii_twin(expr, non_ascii, ascii);
+                    assert_find_matches_ascii_twin(
+                        expr,
+                        non_ascii,
+                        ascii,
+                        op,
+                        find_top_level_single_comparison(expr, op),
+                        find_top_level_single_comparison(&twin, op),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_top_level_single_comparison_three_byte_char_before_lt_does_not_panic() {
+        let pos = find_top_level_single_comparison("€ < 1", "<").expect("finds <");
+        assert_eq!(&"€ < 1"[pos..pos + 1], "<");
+        assert_eq!(&"€ < 1"[..pos], "€ ");
+    }
+
+    #[test]
+    fn find_top_level_single_comparison_skips_compound_operators() {
+        assert_eq!(find_top_level_single_comparison("a <= b", "<"), None);
+        assert_eq!(find_top_level_single_comparison("a >= b", ">"), None);
+        assert_eq!(find_top_level_single_comparison("a < b", "<"), Some(2));
+        assert_eq!(find_top_level_single_comparison("a > b", ">"), Some(2));
+    }
 }
