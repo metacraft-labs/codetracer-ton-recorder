@@ -239,17 +239,18 @@ fn split_binary_expr(expr: &str) -> Option<(&str, ArithOp, &str)> {
     // One with no operand to its left (nothing, or another operator) is a
     // sign, not a split: `x * -1` is `x * (-1)`.
     let mut depth = 0i32;
-    let chars: Vec<char> = expr.chars().collect();
+    let chars: Vec<(usize, char)> = expr.char_indices().collect();
     for i in (1..chars.len()).rev() {
-        match chars[i] {
+        let (byte_i, ch) = chars[i];
+        match ch {
             ')' => depth += 1,
             '(' => depth -= 1,
             '+' | '-' if depth == 0 => {
-                let left = expr[..i].trim();
-                let right = expr[i + 1..].trim();
+                let left = expr[..byte_i].trim();
+                let right = expr[byte_i + ch.len_utf8()..].trim();
                 let is_sign = left.is_empty() || left.ends_with(['+', '-', '*', '/', '%']);
                 if !is_sign && !right.is_empty() {
-                    let op = if chars[i] == '+' {
+                    let op = if ch == '+' {
                         ArithOp::Add
                     } else {
                         ArithOp::Sub
@@ -267,14 +268,15 @@ fn split_binary_expr(expr: &str) -> Option<(&str, ArithOp, &str)> {
         ('%', ArithOp::Mod),
     ] {
         let mut depth = 0i32;
-        let chars: Vec<char> = expr.chars().collect();
+        let chars: Vec<(usize, char)> = expr.char_indices().collect();
         for i in (1..chars.len()).rev() {
-            match chars[i] {
+            let (byte_i, c) = chars[i];
+            match c {
                 ')' => depth += 1,
                 '(' => depth -= 1,
                 c if c == *op_char && depth == 0 => {
-                    let left = &expr[..i];
-                    let right = &expr[i + 1..];
+                    let left = &expr[..byte_i];
+                    let right = &expr[byte_i + c.len_utf8()..];
                     if !left.trim().is_empty() && !right.trim().is_empty() {
                         return Some((left.trim(), *op, right.trim()));
                     }

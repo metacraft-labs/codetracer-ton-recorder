@@ -415,22 +415,19 @@ fn parse_expr(expr: &str, known: &HashMap<String, i64>) -> Option<Expr> {
     // Addition and subtraction (lowest arithmetic precedence, right-to-left scan).
     {
         let mut depth = 0i32;
-        let chars: Vec<char> = expr.chars().collect();
+        let chars: Vec<(usize, char)> = expr.char_indices().collect();
         for i in (0..chars.len()).rev() {
-            match chars[i] {
+            let (byte_i, ch) = chars[i];
+            match ch {
                 ')' => depth += 1,
                 '(' => depth -= 1,
                 '+' | '-' if depth == 0 && i > 0 => {
-                    let left = expr[..i].trim();
-                    let right = expr[i + 1..].trim();
+                    let left = expr[..byte_i].trim();
+                    let right = expr[byte_i + ch.len_utf8()..].trim();
                     if !left.is_empty() && !right.is_empty() {
                         let left_ast = parse_expr(left, known)?;
                         let right_ast = parse_expr(right, known)?;
-                        let op = if chars[i] == '+' {
-                            BinOp::Add
-                        } else {
-                            BinOp::Sub
-                        };
+                        let op = if ch == '+' { BinOp::Add } else { BinOp::Sub };
                         return Some(Expr::BinOp {
                             op,
                             left: Box::new(left_ast),
@@ -446,18 +443,19 @@ fn parse_expr(expr: &str, known: &HashMap<String, i64>) -> Option<Expr> {
     // Multiplication, division, modulo (right-to-left scan).
     {
         let mut depth = 0i32;
-        let chars: Vec<char> = expr.chars().collect();
+        let chars: Vec<(usize, char)> = expr.char_indices().collect();
         for i in (0..chars.len()).rev() {
-            match chars[i] {
+            let (byte_i, ch) = chars[i];
+            match ch {
                 ')' => depth += 1,
                 '(' => depth -= 1,
                 '*' | '/' | '%' if depth == 0 && i > 0 => {
-                    let left = expr[..i].trim();
-                    let right = expr[i + 1..].trim();
+                    let left = expr[..byte_i].trim();
+                    let right = expr[byte_i + ch.len_utf8()..].trim();
                     if !left.is_empty() && !right.is_empty() {
                         let left_ast = parse_expr(left, known)?;
                         let right_ast = parse_expr(right, known)?;
-                        let op = match chars[i] {
+                        let op = match ch {
                             '*' => BinOp::Mul,
                             '/' => BinOp::Div,
                             '%' => BinOp::Mod,
@@ -580,7 +578,7 @@ fn compile_ast(expr: &Expr, program: &mut TvmProgram) {
 
 /// Find a multi-character operator at the top level (depth 0) scanning right to left.
 fn find_top_level_op(expr: &str, op: &str) -> Option<usize> {
-    let chars: Vec<char> = expr.chars().collect();
+    let chars: Vec<(usize, char)> = expr.char_indices().collect();
     let op_chars: Vec<char> = op.chars().collect();
     let mut depth = 0i32;
 
@@ -589,13 +587,19 @@ fn find_top_level_op(expr: &str, op: &str) -> Option<usize> {
     }
 
     for i in (0..=chars.len() - op_chars.len()).rev() {
-        match chars[i] {
+        match chars[i].1 {
             ')' => depth += 1,
             '(' => depth -= 1,
             _ => {}
         }
-        if depth == 0 && i > 0 && chars[i..i + op_chars.len()] == op_chars[..] {
-            return Some(i);
+        if depth == 0
+            && i > 0
+            && chars[i..i + op_chars.len()]
+                .iter()
+                .map(|(_, ch)| *ch)
+                .eq(op_chars.iter().copied())
+        {
+            return Some(chars[i].0);
         }
     }
     None
@@ -608,25 +612,25 @@ fn find_top_level_op(expr: &str, op: &str) -> Option<usize> {
 /// the bitwise scanners forward-compatible with logical-operator
 /// support arriving via a parser fast-path.
 fn find_top_level_single_bitwise(expr: &str, op_char: char) -> Option<usize> {
-    let chars: Vec<char> = expr.chars().collect();
+    let chars: Vec<(usize, char)> = expr.char_indices().collect();
     let mut depth = 0i32;
     for i in (0..chars.len()).rev() {
-        match chars[i] {
+        match chars[i].1 {
             ')' => depth += 1,
             '(' => depth -= 1,
             _ => {}
         }
-        if depth == 0 && i > 0 && chars[i] == op_char {
+        if depth == 0 && i > 0 && chars[i].1 == op_char {
             // Skip doubled (`&&` / `||`) and the carat-doubled (`^^`)
             // shapes — none of these are real Tolk operators today,
             // but the guard is cheap and keeps the scanner robust.
-            if i + 1 < chars.len() && chars[i + 1] == op_char {
+            if i + 1 < chars.len() && chars[i + 1].1 == op_char {
                 continue;
             }
-            if chars[i - 1] == op_char {
+            if chars[i - 1].1 == op_char {
                 continue;
             }
-            return Some(i);
+            return Some(chars[i].0);
         }
     }
     None
@@ -635,25 +639,25 @@ fn find_top_level_single_bitwise(expr: &str, op_char: char) -> Option<usize> {
 /// Find a single-char comparison operator (<, >) at top level,
 /// ensuring it is not part of <=, >=, ==, or !=.
 fn find_top_level_single_comparison(expr: &str, op: &str) -> Option<usize> {
-    let chars: Vec<char> = expr.chars().collect();
+    let chars: Vec<(usize, char)> = expr.char_indices().collect();
     let op_char = op.chars().next()?;
     let mut depth = 0i32;
 
     for i in (0..chars.len()).rev() {
-        match chars[i] {
+        match chars[i].1 {
             ')' => depth += 1,
             '(' => depth -= 1,
             _ => {}
         }
-        if depth == 0 && i > 0 && chars[i] == op_char {
+        if depth == 0 && i > 0 && chars[i].1 == op_char {
             // Make sure it is not part of <=, >=, ==, !=.
-            if i + 1 < chars.len() && chars[i + 1] == '=' {
+            if i + 1 < chars.len() && chars[i + 1].1 == '=' {
                 continue;
             }
-            if i > 0 && (chars[i - 1] == '!' || chars[i - 1] == '<' || chars[i - 1] == '>') {
+            if i > 0 && (chars[i - 1].1 == '!' || chars[i - 1].1 == '<' || chars[i - 1].1 == '>') {
                 continue;
             }
-            return Some(i);
+            return Some(chars[i].0);
         }
     }
     None
