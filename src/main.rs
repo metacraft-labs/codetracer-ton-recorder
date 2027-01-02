@@ -53,7 +53,7 @@ const DEFAULT_OUT_DIR: &str = "./ct-traces/";
 // CLI definition
 // ---------------------------------------------------------------------------
 
-/// CodeTracer Tolk/TON recorder — record Tolk program execution traces.
+/// CodeTracer Tolk/TON recorder — record evaluations of Tolk source files.
 ///
 /// Traces are always written in the canonical CTFS multi-stream format.
 /// To convert a recorded `.ct` bundle to JSON / text for inspection, use
@@ -62,9 +62,9 @@ const DEFAULT_OUT_DIR: &str = "./ct-traces/";
 #[command(
     name = "codetracer-ton-recorder",
     version,
-    about = "Record Tolk/TON program execution traces for CodeTracer (CTFS-only). \
+    about = "Record evaluations of Tolk source files for CodeTracer (CTFS-only). \
              Use `ct print` from codetracer-trace-format-nim for human-readable conversion.",
-    long_about = "Record Tolk/TON program execution traces for CodeTracer.\n\
+    long_about = "Record evaluations of Tolk source files for CodeTracer.\n\
                   \n\
                   Output is always written in the canonical CodeTracer CTFS\n\
                   multi-stream format. Use `ct print` (shipped with the\n\
@@ -83,20 +83,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Record execution of a Tolk program.
+    /// Record an evaluation of a Tolk source file.
     ///
-    /// Parses the given .tolk source file, evaluates function bodies,
-    /// captures the execution trace, and writes a CTFS trace bundle
-    /// to `--out-dir`.
+    /// Parses the given .tolk source file, evaluates it statement by
+    /// statement and writes the steps as a CTFS bundle to `--out-dir`. The
+    /// Tolk compiler is not called, and no compiled contract is run.
     Record(RecordArgs),
 
     /// Parse @ton/sandbox vm_logs_full output and produce a CodeTracer trace.
+    ///
+    /// Each step is one TVM instruction. The log is not mapped to the source
+    /// yet: a step's line number is the number of the instruction in the log.
     TraceSandbox(TraceSandboxArgs),
 
-    /// Replay an on-chain TON transaction and produce a CodeTracer trace.
+    /// Placeholder for replaying an on-chain TON transaction.
     ///
-    /// Fetches the transaction and contract state from a Liteserver,
-    /// re-executes the TVM computation, and writes a CTFS trace bundle.
+    /// Reading a transaction and a contract's state from a Liteserver is not
+    /// implemented, so this command ends with an error and writes no trace.
     Replay(ReplayArgs),
 
     /// Print version information.
@@ -127,7 +130,7 @@ struct ReplayArgs {
     #[arg(long)]
     address: String,
 
-    /// Liteserver endpoint for fetching chain data.
+    /// Liteserver endpoint; nothing is fetched from it yet.
     #[arg(long, default_value = "https://ton.org/global-config.json")]
     endpoint: String,
 
@@ -135,10 +138,7 @@ struct ReplayArgs {
     #[arg(long)]
     source_dir: Option<PathBuf>,
 
-    /// Directory where the trace files will be written.
-    ///
-    /// Falls back to the `CODETRACER_TON_RECORDER_OUT_DIR` environment
-    /// variable when the flag is omitted.
+    /// Output directory; it is created, but no trace is written yet.
     #[arg(short = 'o', long)]
     out_dir: Option<PathBuf>,
 }
@@ -149,7 +149,7 @@ struct TraceSandboxArgs {
     #[arg(long)]
     vm_log: PathBuf,
 
-    /// Path to the Tolk source file (for source mapping).
+    /// Path of the Tolk source file that the trace names.
     #[arg(long, default_value = "contract.tolk")]
     source: PathBuf,
 

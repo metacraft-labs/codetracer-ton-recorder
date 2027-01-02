@@ -626,3 +626,50 @@ fn test_help_mentions_ct_print() {
         "--help must mention `ct print` as the conversion tool; got:\n{help}"
     );
 }
+
+/// The long help of a subcommand, with every run of white space as one space.
+fn subcommand_help(subcommand: &str) -> String {
+    let output = cargo_bin()
+        .args([subcommand, "--help"])
+        .output()
+        .expect("failed to run --help");
+    assert!(output.status.success(), "{subcommand} --help must succeed");
+    let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn replay_help_says_that_it_is_a_placeholder() {
+    let help = subcommand_help("replay");
+    assert!(help.contains("Placeholder"), "got:\n{help}");
+    assert!(
+        help.contains("ends with an error and writes no trace"),
+        "got:\n{help}"
+    );
+    assert!(
+        !help.contains("trace files will be written"),
+        "replay must not promise trace files; got:\n{help}"
+    );
+}
+
+#[test]
+fn record_help_says_that_the_source_is_evaluated() {
+    let help = subcommand_help("record");
+    assert!(
+        help.contains("Record an evaluation of a Tolk source file"),
+        "got:\n{help}"
+    );
+    assert!(
+        help.contains("The Tolk compiler is not called"),
+        "got:\n{help}"
+    );
+}
+
+#[test]
+fn trace_sandbox_help_says_what_a_line_number_is() {
+    let help = subcommand_help("trace-sandbox");
+    assert!(
+        help.contains("a step's line number is the number of the instruction in the log"),
+        "got:\n{help}"
+    );
+}
